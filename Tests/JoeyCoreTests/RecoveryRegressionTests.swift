@@ -1476,6 +1476,53 @@ final class RecoveryRegressionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent(saved.clips[0].filename).path),
                        "Completed Drive recovery removes only the Joey-owned local clip")
     }
+
+    func testDeterministicQAFailureFailsFastToNeedsAttentionWithoutRerenderingOnRetry() async throws {
+        let root = try workspace();defer {try? FileManager.default.removeItem(at:root)}
+        let original = root.appendingPathComponent("source.mp4")
+        _ = try await Processes.run("ffmpeg",["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=440:duration=2","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-c:a","aac",original.path])
+        var request = try Fixtures.request(dir:root,path:original.path)
+        request.profile = try Fixtures.landscapeProfile(dir:root)
+        request.profile.x!.maxBytes = 10_000
+        request.profile.instagram!.maxBytes = 10_000
+        let transcriptURL = root.appendingPathComponent("transcript.json")
+        try Persistence.save(Transcript(sourceID:request.sourceID,sourceSHA256:try Integrity.sha256(original),duration:2,
+            engine:"Synthetic test only",segments:[TranscriptSegment(start:0,end:2,text:"Complete synthetic source.")]),to:transcriptURL)
+        request.transcriptPath = transcriptURL.path
+
+        let coordinator = try Coordinator(root:root)
+        let first = try await coordinator.run(request)
+        XCTAssertEqual(first.state,.failed)
+        XCTAssertEqual(first.clips.count,1)
+        XCTAssertEqual(first.clips[0].failureStage,"QA clip 1")
+        XCTAssertNotNil(first.clips[0].error)
+
+        let scratchDir = await coordinator.directory(for:first.id).appendingPathComponent("scratch/1")
+        let initialAttempts = Set(try FileManager.default.contentsOfDirectory(atPath:scratchDir.path))
+        XCTAssertEqual(initialAttempts.count,1)
+
+        let qaStages = ReusableSourceDownloadCounter()
+        let retried = try await coordinator.run(request) {job in
+            if job.stage == "QA clip 1" {await qaStages.increment()}
+        }
+        let qaStageUpdates = await qaStages.count
+        XCTAssertGreaterThan(qaStageUpdates,0)
+        XCTAssertEqual(retried.state,.failed)
+        XCTAssertEqual(retried.stage,"QA clip 1")
+        XCTAssertEqual(JobPresentation(job:retried).status,"Needs attention")
+        XCTAssertEqual(retried.clips[0].failureStage,"QA clip 1")
+        XCTAssertEqual(retried.clips[0].error,first.clips[0].error)
+
+        let allAttempts = Set(try FileManager.default.contentsOfDirectory(atPath:scratchDir.path))
+        let newAttempts = allAttempts.subtracting(initialAttempts)
+        XCTAssertEqual(newAttempts.count,1)
+        let newAttemptDir = scratchDir.appendingPathComponent(try XCTUnwrap(newAttempts.first))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:newAttemptDir.appendingPathComponent("selected.wav").path),
+                       "Deterministic QA fail-fast must not invoke Media.render on retry")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:newAttemptDir.appendingPathComponent("render.partial.mp4").path),
+                       "Deterministic QA fail-fast must not create a new render.partial.mp4 on retry")
+    }
 }
 
 private actor ReusableSourceDownloadCounter {

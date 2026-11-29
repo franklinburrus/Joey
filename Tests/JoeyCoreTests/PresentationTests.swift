@@ -299,4 +299,34 @@ final class PresentationTests: XCTestCase {
             XCTAssertFalse(view.stages.first {$0.id == "delivery"}!.verified)
         }
     }
+
+    func testClipRetrySurfacesPriorFailureStageAndErrorDuringRenderAndQA() throws {
+        var request = try Fixtures.request(dir:FileManager.default.temporaryDirectory,path:"fixture")
+        request.fileToDrive = true
+        var job = JobRecord(id:"fixture",request:request)
+        let qa = QAReport(checkedAt:Date(),checks:[:],outputSHA256:"fixture",passed:true,limitations:[])
+        job.clips = [
+            ClipRecord(id:1,title:"One",intervals:[Interval(0,5)],filename:"one.mp4",qa:qa),
+            ClipRecord(id:2,title:"Two",intervals:[Interval(5,10)],filename:"two.mp4",
+                       failureStage:"QA clip 2",error:"Source picture timeline differs at output 0.0s")
+        ]
+        job.state = .processing
+
+        job.stage = "render clip 2"
+        let renderView = JobPresentation(job:job)
+        XCTAssertEqual(renderView.stage,"Creating clip 2 of 2 · Retrying clip 2 after QA clip 2 failure: Source picture timeline differs at output 0.0s")
+        XCTAssertEqual(renderView.stages.first {$0.id == "planning"}?.detail,"2 clips · Retrying clip 2 after QA clip 2 failure: Source picture timeline differs at output 0.0s")
+        XCTAssertEqual(renderView.stages.first {$0.id == "qa"}?.detail,"1/2 passed · Retrying clip 2 after QA clip 2 failure: Source picture timeline differs at output 0.0s")
+
+        job.stage = "QA clip 2"
+        let qaView = JobPresentation(job:job)
+        XCTAssertEqual(qaView.stage,"Checking clip 2 of 2 · Retrying clip 2 after QA clip 2 failure: Source picture timeline differs at output 0.0s")
+        XCTAssertEqual(qaView.stages.first {$0.id == "qa"}?.detail,"1/2 passed · Retrying clip 2 after QA clip 2 failure: Source picture timeline differs at output 0.0s")
+        XCTAssertEqual(qaView.stages.first {$0.id == "planning"}?.detail,"2 clips")
+
+        job.clips[1].failureStage = nil
+        job.clips[1].error = nil
+        job.stage = "render clip 2"
+        XCTAssertEqual(JobPresentation(job:job).stage,"Creating clip 2 of 2")
+    }
 }

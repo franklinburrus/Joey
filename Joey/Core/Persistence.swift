@@ -86,6 +86,67 @@ public enum Persistence {
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         return String((parts.isEmpty ? "Untitled" : parts).prefix(90))
     }
+    public static let scratchMountPoint = URL(fileURLWithPath: "/Volumes/Scratch", isDirectory: true)
+    public static let scratchWorkspaceRoot = URL(fileURLWithPath: "/Volumes/Scratch/joey", isDirectory: true)
+    public static var scratchDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("scratch", isDirectory: true) }
+    public static var rendersDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("renders", isDirectory: true) }
+    public static var tmpDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("tmp", isDirectory: true) }
+
+    public static func isScratchMounted(_ mountURL: URL = scratchMountPoint) -> Bool {
+        var mountStat = stat()
+        var parentStat = stat()
+        let parentPath = mountURL.deletingLastPathComponent().path
+        guard lstat(mountURL.path, &mountStat) == 0,
+              (mountStat.st_mode & S_IFMT) == S_IFDIR,
+              lstat(parentPath, &parentStat) == 0 else {
+            return false
+        }
+        return mountStat.st_dev != parentStat.st_dev
+    }
+
+    public static func requireScratchWorkspace() throws -> (scratch: URL, renders: URL, tmp: URL) {
+        guard isScratchMounted() else {
+            throw JoeyError.dependency("External media scratch volume /Volumes/Scratch is not mounted")
+        }
+        let dirs = (scratch: scratchDirectory, renders: rendersDirectory, tmp: tmpDirectory)
+        for dir in [dirs.scratch, dirs.renders, dirs.tmp] {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        return dirs
+    }
+
+    public static func shouldUseScratchWorkspace(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> Bool {
+        if environment["JOEY_USE_SCRATCH_SSD"] == "1" { return true }
+        if isRunningTests || environment["XCTestConfigurationFilePath"] != nil { return false }
+        return true
+    }
+
+    public static func activeTemporaryDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> URL {
+        if shouldUseScratchWorkspace(environment: environment, isRunningTests: isRunningTests),
+           let dirs = try? requireScratchWorkspace() {
+            return dirs.tmp
+        }
+        return FileManager.default.temporaryDirectory
+    }
+
+    public static func activeRendersDirectory(
+        fallback: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> URL {
+        if shouldUseScratchWorkspace(environment: environment, isRunningTests: isRunningTests),
+           let dirs = try? requireScratchWorkspace() {
+            return dirs.renders
+        }
+        return fallback
+    }
+
     public static var defaultRoot: URL {
         let environment = ProcessInfo.processInfo.environment
         return defaultRoot(environment:environment,homeDirectory:FileManager.default.homeDirectoryForCurrentUser)
@@ -102,6 +163,13 @@ public enum Persistence {
         return URL(fileURLWithPath:override,isDirectory:true).standardizedFileURL
     }
     public static func checkDisk(at url: URL, requiredBytes: Int64) throws {
+        let defaultCanonical = (try? StorageManager.canonicalRoot(defaultRoot)) ?? defaultRoot.standardizedFileURL
+        let targetCanonical = (try? StorageManager.canonicalRoot(url)) ?? url.standardizedFileURL
+        if targetCanonical == defaultCanonical || ProcessInfo.processInfo.environment["JOEY_USE_SCRATCH_SSD"] == "1" {
+            let ws = try requireScratchWorkspace()
+            try StorageManager.checkCapacity(at:ws.scratch,requiredBytes:requiredBytes)
+            return
+        }
         try StorageManager.checkCapacity(at:url,requiredBytes:requiredBytes)
     }
 }

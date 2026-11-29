@@ -34,14 +34,31 @@ struct JobPresentation {
         }
         return Stage(id:"source",title:"Source",detail:"Verified original",verified:true)
     }
+    private var activeClipRetryDetail: String? {
+        let prefix: String
+        if job.stage.hasPrefix("render clip ") { prefix = "render clip " }
+        else if job.stage.hasPrefix("QA clip ") { prefix = "QA clip " }
+        else { return nil }
+        guard let id = Int(job.stage.dropFirst(prefix.count)),
+              let clip = job.clips.first(where: { $0.id == id }),
+              let failureStage = clip.failureStage, !failureStage.isEmpty else {
+            return nil
+        }
+        let priorError = (clip.error?.isEmpty == false) ? clip.error! : "previous attempt failed"
+        return "Retrying clip \(clip.id) after \(failureStage) failure: \(priorError)"
+    }
     /// Each stage reports its own saved evidence, not an inferred position in
     /// a linear timeline. Recovery can reuse later work while retrying a stage.
     var stages: [Stage] {
-        [
+        let planningBase = total > 0 ? "\(total) clips" : "Pending"
+        let planningDetail = (activeStageID == "planning" ? activeClipRetryDetail : nil).map { "\(planningBase) · \($0)" } ?? planningBase
+        let qaBase = "\(accepted)/\(total) passed"
+        let qaDetail = activeClipRetryDetail.map { "\(qaBase) · \($0)" } ?? qaBase
+        return [
             sourceStage,
             Stage(id:"transcript",title:"Transcript",detail:job.transcript != nil ? "Source-bound transcript" : job.planningBasis == .deterministicTime ? "Unavailable · time-based planning" : "Pending",verified:job.transcript != nil),
-            Stage(id:"planning",title:"Clip plan",detail:total > 0 ? "\(total) clips" : "Pending",verified:total > 0),
-            Stage(id:"qa",title:"Automatic QA",detail:"\(accepted)/\(total) passed",verified:total > 0 && accepted == total),
+            Stage(id:"planning",title:"Clip plan",detail:planningDetail,verified:total > 0),
+            Stage(id:"qa",title:"Automatic QA",detail:qaDetail,verified:total > 0 && accepted == total),
             Stage(id:"delivery",title:"Drive",detail:deliveryStatus,verified:total > 0 && filed == total),
             Stage(id:"records",title:"Records",detail:recordStatus,verified:completed)
         ]
@@ -139,8 +156,14 @@ struct JobPresentation {
         case "register reconciliation", "final Drive package verification": return "Verifying delivery records"
         case "complete": return completed ? "Delivery verified" : filed < total ? "Drive filing required" : "Verifying delivery records"
         default:
-            if job.stage.hasPrefix("render clip ") { return job.stage.replacingOccurrences(of:"render clip ",with:"Creating clip ")+" of \(total)" }
-            if job.stage.hasPrefix("QA clip ") { return job.stage.replacingOccurrences(of:"QA clip ",with:"Checking clip ")+" of \(total)" }
+            if job.stage.hasPrefix("render clip ") {
+                let base = job.stage.replacingOccurrences(of:"render clip ",with:"Creating clip ")+" of \(total)"
+                return activeClipRetryDetail.map { "\(base) · \($0)" } ?? base
+            }
+            if job.stage.hasPrefix("QA clip ") {
+                let base = job.stage.replacingOccurrences(of:"QA clip ",with:"Checking clip ")+" of \(total)"
+                return activeClipRetryDetail.map { "\(base) · \($0)" } ?? base
+            }
             if job.stage.hasPrefix("Drive clip ") { return job.stage.replacingOccurrences(of:"Drive clip ",with:"Filing clip ")+" of \(total)" }
             return job.stage
         }

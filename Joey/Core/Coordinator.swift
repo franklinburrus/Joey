@@ -605,23 +605,41 @@ public actor Coordinator {
                     if request.productionWorkflow == .joeBudden,branding == nil {branding = try JoeBranding.load(root:root)}
                     let render: RenderReceipt
                     var prevalidatedQA: QAReport?
-                    let candidateDirs = ([work] + ((try? FileManager.default.contentsOfDirectory(
+                    let priorCandidates = ((try? FileManager.default.contentsOfDirectory(
                         at:work.deletingLastPathComponent(),
                         includingPropertiesForKeys:[.contentModificationDateKey],
                         options:.skipsHiddenFiles
-                    ))?.filter {$0.standardizedFileURL != work.standardizedFileURL}.sorted {
+                    ))?.filter {
+                        $0.standardizedFileURL != work.standardizedFileURL &&
+                        FileManager.default.fileExists(atPath:$0.appendingPathComponent("render.partial.mp4").path) &&
+                        FileManager.default.fileExists(atPath:$0.appendingPathComponent("render.json").path)
+                    }.sorted {
                         let a = (try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                         let b = (try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                         return a > b
-                    } ?? []))
+                    } ?? [])
+                    let candidateDirs = [work] + Array(priorCandidates.prefix(1))
                     var reused: (RenderReceipt, QAReport)?
                     for candidate in candidateDirs {
                         let candidatePartial = candidate.appendingPathComponent("render.partial.mp4")
                         let candidateReceiptURL = candidate.appendingPathComponent("render.json")
                         guard FileManager.default.fileExists(atPath:candidatePartial.path),
                               FileManager.default.fileExists(atPath:candidateReceiptURL.path),
-                              let existing: RenderReceipt = try? Persistence.load(candidateReceiptURL),
-                              let validated = try? await Media.validate(output:candidatePartial,source:source,clip:clip,profile:request.profile,render:existing,work:work) else {
+                              let existing: RenderReceipt = try? Persistence.load(candidateReceiptURL) else {
+                            continue
+                        }
+                        let validated: QAReport
+                        do {
+                            validated = try await Media.validate(output:candidatePartial,source:source,clip:clip,profile:request.profile,render:existing,work:work)
+                        } catch {
+                            if error is CancellationError || error is StorageBlocked {throw error}
+                            if clip.failureStage == "QA clip \(clip.id)",
+                               let priorError = clip.error,
+                               priorError == error.localizedDescription,
+                               (existing.joeBranding != nil) == (branding != nil) {
+                                job.stage = "QA clip \(clip.id)"; try await save()
+                                throw error
+                            }
                             continue
                         }
                         if candidate.standardizedFileURL != work.standardizedFileURL {
@@ -644,6 +662,9 @@ public actor Coordinator {
                         do {qa = try await Media.validate(output:partial,source:source,clip:clip,profile:request.profile,render:render,work:work)}
                         catch {
                             if error is CancellationError || error is StorageBlocked {throw error}
+                            if clip.failureStage == "QA clip \(clip.id)", clip.error == error.localizedDescription {
+                                throw error
+                            }
                             // One supported clean re-encode repairs partial/corrupt
                             // local writes. Deterministic failure stays an error.
                             try authorizeNewOperation()

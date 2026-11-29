@@ -62,6 +62,7 @@ public final class StorageManager {
     @TaskLocal static var capacityOverride: (@Sendable () -> Int64)?
     @TaskLocal static var capacityRetryNanoseconds: UInt64 = 60_000_000_000
     private let root: URL
+    private let scratchRoot: URL
     private let lock: ProcessingLock
     private let fm = FileManager.default
     private static let gib: Int64 = 1024*1024*1024
@@ -78,8 +79,20 @@ public final class StorageManager {
 
     init(root: URL, lock: ProcessingLock) throws {
         guard root.standardizedFileURL == lock.directory.standardizedFileURL else {throw JoeyError.invalid("Storage lock does not own this root")}
-        self.root = try Self.canonicalRoot(root); self.lock = lock
+        self.root = try Self.canonicalRoot(root)
+        self.scratchRoot = try Self.resolveScratchRoot(for:self.root)
+        self.lock = lock
         try Self.noLinks(self.root)
+        try Self.noLinks(self.scratchRoot)
+    }
+    static func resolveScratchRoot(for canonicalRoot: URL) throws -> URL {
+        let defaultCanonical = (try? Self.canonicalRoot(Persistence.defaultRoot)) ?? Persistence.defaultRoot.standardizedFileURL
+        if canonicalRoot.standardizedFileURL == defaultCanonical.standardizedFileURL ||
+           ProcessInfo.processInfo.environment["JOEY_USE_SCRATCH_SSD"] == "1" {
+            let ws = try Persistence.requireScratchWorkspace()
+            return try Self.canonicalRoot(ws.scratch)
+        }
+        return canonicalRoot
     }
     static func canonicalRoot(_ url: URL) throws -> URL {
         guard let path = realpath(url.path,nil) else {throw JoeyError.invalid("Working storage root is missing")}
@@ -166,7 +179,7 @@ public final class StorageManager {
     }
     private func work(_ a: ScratchAttempt) throws -> URL {
         guard a.version == 1, Self.component(a.jobID), a.clipID > 0, UUID(uuidString:a.id) != nil else {throw JoeyError.invalid("Invalid scratch identity")}
-        let url = root.appendingPathComponent("jobs/\(a.jobID)/scratch/\(a.clipID)/\(a.id)")
+        let url = scratchRoot.appendingPathComponent("jobs/\(a.jobID)/scratch/\(a.clipID)/\(a.id)")
         try Self.noLinks(url)
         var st = stat()
         guard lstat(url.path,&st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
@@ -176,7 +189,7 @@ public final class StorageManager {
     private func receiptURL(_ a: ScratchAttempt) -> URL {root.appendingPathComponent("jobs/\(a.jobID)/storage-attempts/\(a.id).json")}
     func begin(jobID: String, clipID: Int) throws -> URL {
         guard Self.component(jobID),clipID > 0 else {throw JoeyError.invalid("Invalid scratch owner")}
-        let parent = root.appendingPathComponent("jobs/\(jobID)/scratch/\(clipID)")
+        let parent = scratchRoot.appendingPathComponent("jobs/\(jobID)/scratch/\(clipID)")
         // Check existing ancestors before any recursive creation.
         var ancestor = parent
         while !fm.fileExists(atPath:ancestor.path) {ancestor.deleteLastPathComponent()}
@@ -568,8 +581,9 @@ public final class StorageManager {
     }
     public static func inspect(root: URL) throws -> StorageSnapshot {
         let root = try canonicalRoot(root)
+        let scratchRoot = try resolveScratchRoot(for:root)
         var snapshot = StorageSnapshot()
-        snapshot.availableBytes = try capacity(at:root).free
+        snapshot.availableBytes = try capacity(at:scratchRoot).free
         let fm = FileManager.default
         var activeJobs = Set<String>()
         if let dirs = try? fm.contentsOfDirectory(at:root.appendingPathComponent("jobs"),includingPropertiesForKeys:nil) {
@@ -589,6 +603,21 @@ public final class StorageManager {
                     snapshot.temporaryBytes += bytes
                     if activeJobs.contains(relative[1]) {snapshot.activeBytes += bytes}
                 } else {snapshot.protectedBytes += bytes}
+            }
+        }
+        if scratchRoot.standardizedFileURL != root.standardizedFileURL,
+           let entries = fm.enumerator(at:scratchRoot,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey],options:[]) {
+            for case let file as URL in entries {
+                let values = try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
+                if values.isSymbolicLink == true {entries.skipDescendants();continue}
+                guard values.isRegularFile == true else {continue}
+                let bytes = Int64(values.fileSize ?? 0)
+                snapshot.totalBytes += bytes
+                snapshot.temporaryBytes += bytes
+                let relative = String(file.path.dropFirst(scratchRoot.path.count+1)).split(separator:"/").map(String.init)
+                if relative.count >= 5,relative[0] == "jobs",relative[2] == "scratch",activeJobs.contains(relative[1]) {
+                    snapshot.activeBytes += bytes
+                }
             }
         }
         do {
@@ -611,7 +640,7 @@ public final class StorageManager {
         let workers = try ProcessingLock(directory:root,name:"storage-workers.lock")
         defer {withExtendedLifetime(workers) {}}
         var result = StorageCleanupResult()
-        result.freeBytesBefore = try Self.capacity(at:root).free
+        result.freeBytesBefore = try Self.capacity(at:scratchRoot).free
         let audit = root.appendingPathComponent("storage-cleanup")
         if fm.fileExists(atPath:audit.path) {try Self.noLinks(audit)}
         let receipt = audit.appendingPathComponent(UUID().uuidString+".json")
@@ -654,7 +683,7 @@ public final class StorageManager {
                 a.removed = true;try Persistence.save(a,to:receiptURL(a))
             } catch {result.errors.append("\(a.jobID)/\(a.id): \(error.localizedDescription)")}
         }
-        result.freeBytesAfter = try Self.capacity(at:root).free
+        result.freeBytesAfter = try Self.capacity(at:scratchRoot).free
         if receiptWritten || result.removedFiles > 0 || !result.errors.isEmpty {
             try Persistence.save(result,to:receipt)
         }

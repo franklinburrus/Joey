@@ -432,4 +432,32 @@ final class StorageTests: XCTestCase {
         XCTAssertTrue(again.registerRows.isEmpty)
     }
 
+    func testExternalScratchMountGuardAndRouting() throws {
+        XCTAssertFalse(Persistence.isScratchMounted(URL(fileURLWithPath: "/nonexistent-scratch-volume")))
+        XCTAssertFalse(Persistence.isScratchMounted(FileManager.default.temporaryDirectory))
+        if Persistence.isScratchMounted() {
+            let ws = try Persistence.requireScratchWorkspace()
+            XCTAssertEqual(ws.scratch.standardizedFileURL.path, "/Volumes/Scratch/joey/scratch")
+            XCTAssertEqual(ws.renders.standardizedFileURL.path, "/Volumes/Scratch/joey/renders")
+            XCTAssertEqual(ws.tmp.standardizedFileURL.path, "/Volumes/Scratch/joey/tmp")
+            XCTAssertTrue(Persistence.shouldUseScratchWorkspace(environment: [:], isRunningTests: false))
+            XCTAssertFalse(Persistence.shouldUseScratchWorkspace(environment: [:], isRunningTests: true))
+            XCTAssertTrue(Persistence.shouldUseScratchWorkspace(environment: ["JOEY_USE_SCRATCH_SSD": "1"], isRunningTests: true))
+            XCTAssertEqual(Persistence.activeTemporaryDirectory(environment: [:], isRunningTests: false).standardizedFileURL.path, "/Volumes/Scratch/joey/tmp")
+            XCTAssertEqual(Persistence.activeTemporaryDirectory(environment: ["JOEY_USE_SCRATCH_SSD": "1"], isRunningTests: true).standardizedFileURL.path, "/Volumes/Scratch/joey/tmp")
+            let fallback = FileManager.default.temporaryDirectory
+            XCTAssertEqual(Persistence.activeRendersDirectory(fallback: fallback, environment: [:], isRunningTests: false).standardizedFileURL.path, "/Volumes/Scratch/joey/renders")
+            let defaultCanonical = (try? StorageManager.canonicalRoot(Persistence.defaultRoot)) ?? Persistence.defaultRoot.standardizedFileURL
+            if FileManager.default.fileExists(atPath: defaultCanonical.path) {
+                let resolved = try StorageManager.resolveScratchRoot(for: defaultCanonical)
+                XCTAssertEqual(resolved.standardizedFileURL.path, "/Volumes/Scratch/joey/scratch")
+            }
+        }
+        let tempRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let canonicalTemp = try StorageManager.canonicalRoot(tempRoot)
+        XCTAssertEqual(try StorageManager.resolveScratchRoot(for: canonicalTemp), canonicalTemp)
+    }
+
 }

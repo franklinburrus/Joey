@@ -218,7 +218,7 @@ public actor DriveDelivery {
                 guard manifests.count == 1,let manifestID = manifests[0]["id"] as? String else {
                     throw JoeyError.dependency("Existing folder lacks verified job ownership, compatible manifest or recoverable empty-folder creation intent: \(id)")
                 }
-                let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
+                let temporary = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
                 defer {try? FileManager.default.removeItem(at:temporary)}
                 let info = try await metadata(manifestID)
                 guard info["parents"] as? [String] == [id],info["trashed"] as? Bool == false else {throw JoeyError.failed("Existing manifest location changed")}
@@ -600,7 +600,7 @@ public actor DriveDelivery {
         return url
     }
     private func readRemoteBytes(name: String, parent: String, expectedSHA: String, expectedMD5: String, expectedBytes: Int64) async throws {
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
+        let temporary = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:temporary)}
         _ = try await runReadHelper("rclone",["copyto",remote+":"+name,temporary.path,"--drive-root-folder-id",parent,"--retries","1","--transfers","1","--checkers","1"])
         let attrs = try FileManager.default.attributesOfItem(atPath:temporary.path)

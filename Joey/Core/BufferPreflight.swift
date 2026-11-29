@@ -119,7 +119,7 @@ public enum BufferPreflight {
             guard try size(local) == expectedBytes else {throw JoeyError.failed("Buffer preflight: local accepted output size differs from its Drive receipt")}
             return try await operation(local)
         }
-        let temporaryRoot = try StorageManager.canonicalRoot(FileManager.default.temporaryDirectory)
+        let temporaryRoot = try StorageManager.canonicalRoot(Persistence.activeTemporaryDirectory())
         let temporaryDirectory = temporaryRoot.appendingPathComponent("joey-buffer-preflight-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:temporaryDirectory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:temporaryDirectory)}
