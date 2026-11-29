@@ -1,8 +1,65 @@
 import XCTest
 import Darwin
 @testable import JoeyCore
+@testable import JoeyInterface
 
 final class RecoveryRegressionTests: XCTestCase {
+    @MainActor func testJoeQueueYieldsOnLowSpaceAndUsesSavedCursorAfterRestart() async throws {
+        let root = try workspace()
+        defer {try? FileManager.default.removeItem(at:root)}
+        let episodes = (1...2).map { (number: Int) -> DiscoveredSource in
+            DiscoveredSource(id:"youtube:abcdefghij\(number)",title:"Episode \(number)",
+                url:"https://www.youtube.com/watch?v=abcdefghij\(number)",duration:600,
+                channelID:SourceDiscovery.joeChannelID,episodeNumber:number)
+        }
+        var ids: [String] = []
+        for episode in episodes {
+            let request = try ProductionIntake.request(source:episode,content:.joeBudden,mode:.fullShow,sharedProfile:nil)
+            let job = JobRecord(id:try request.stableID(),request:request)
+            try Persistence.save(job,to:root.appendingPathComponent("jobs/\(job.id)/job.json"))
+            ids.append(job.id)
+        }
+        let savedQueue = root.appendingPathComponent("joe-automation.json")
+        func runPass(_ model: JobModel) async {
+            let pass = Task {
+                await StorageManager.$capacityOverride.withValue({0}) {
+                    await model.runJoeQueue()
+                }
+            }
+            let timeout = Task {
+                try await Task.sleep(nanoseconds:5_000_000_000)
+                pass.cancel()
+            }
+            defer {timeout.cancel()}
+            await pass.value
+        }
+        let first = JobModel(root:root,startsAutomatically:false)
+        first.joeAutomation.enabled = true
+        first.joeAutomation.afterEpisode = 0
+        first.joeAutomation.queue = [episodes[0]]
+        await first.refresh()
+        await runPass(first)
+        let blocked = try XCTUnwrap(first.jobs.first { $0.id == ids[0] })
+        XCTAssertNotNil(blocked.storageRequiredBytes)
+        XCTAssertFalse(first.busy)
+        XCTAssertNoThrow(try ProcessingLock(directory:root))
+
+        let reopened = JobModel(root:root,startsAutomatically:false)
+        reopened.joeAutomation = try Persistence.load(savedQueue)
+        XCTAssertEqual(reopened.joeAutomation.lastAttemptedEpisodeID,episodes[0].id)
+        reopened.joeAutomation.reconcile(episodes,completed:[])
+        await reopened.refresh()
+        await runPass(reopened)
+        // Both attempts checkpoint low space. The newly discovered episode went
+        // first, then the older one received one retry before this pass ended.
+        XCTAssertEqual(reopened.selected,ids[0])
+        XCTAssertTrue(reopened.jobs.allSatisfy { $0.storageRequiredBytes != nil && $0.clips.isEmpty })
+        let final: JoeAutomationState = try Persistence.load(savedQueue)
+        XCTAssertEqual(final.queue.map(\.id),episodes.map(\.id))
+        XCTAssertEqual(final.nextInterleavedEpisodeID,episodes[1].id)
+        XCTAssertNoThrow(try ProcessingLock(directory:root))
+    }
+
     func testHistoricalAcceptedDurationRetainsSavedHardLimitWithoutNewEncodingMargin() async throws {
         let root = try workspace()
         defer {try? FileManager.default.removeItem(at:root)}

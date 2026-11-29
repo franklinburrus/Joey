@@ -166,12 +166,13 @@ public actor Coordinator {
     /// Fresh link admission reconciles under the processing lock before the
     /// caller freezes ownership. Existing immutable callers use the overload above.
     public func run(_ request: JobRequest, estimatedDuration: Double? = nil,
+                    waitForStorage: Bool = true,
                     admitLink: (@Sendable (JobRequest) async throws -> Void)?,
                     progress: @escaping @Sendable (JobRecord) async throws -> Void = {_ in}) async throws -> JobRecord {
         try await StorageManager.$processingRoot.withValue(root) {
             while true {
                 let job = try await execute(request,estimatedDuration:estimatedDuration,admitLink:admitLink,progress:progress)
-                guard let needed = job.storageRequiredBytes else {return job}
+                guard waitForStorage, let needed = job.storageRequiredBytes else {return job}
                 // Hold the exclusive processing lock across capacity wait so a
                 // second Joey process cannot adopt the same job. Cleanup uses
                 // the held lock instead of opening a competing exclusive lock.
@@ -849,7 +850,7 @@ public actor Coordinator {
                 job.stage = "source"
                 job.error = error is CancellationError ? "Cancelled; source evidence preserved for resume" : error.localizedDescription
                 if let blocked = error as? StorageBlocked {
-                    job.state = .processing;job.stage = "Storage blocked — capacity recheck in 60 seconds"
+                    job.state = .processing;job.stage = "Storage blocked"
                     job.storageRequiredBytes = blocked.required
                 } else {job.storageRequiredBytes = nil}
                 try await save()
@@ -859,7 +860,7 @@ public actor Coordinator {
             if reopeningCompleted || taxstoneNeedsReconciliation {job.completionReconciliationRequired = true}
             job.state = error is CancellationError ? .cancelled : (hasAccepted ? .qaPassed : .failed)
             if let blocked = error as? StorageBlocked {
-                job.state = .processing;job.stage = "Storage blocked — capacity recheck in 60 seconds"
+                job.state = .processing;job.stage = "Storage blocked"
                 job.storageRequiredBytes = blocked.required
             } else {job.storageRequiredBytes = nil}
             job.error = error is CancellationError ? "Cancelled; progress preserved for resume" : error.localizedDescription

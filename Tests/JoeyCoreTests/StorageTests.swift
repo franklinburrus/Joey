@@ -465,6 +465,14 @@ final class StorageTests: XCTestCase {
             XCTAssertThrowsError(try StorageManager.localMediaURL(checkpointDirectory:durable,filename:"../escape"))
 
             XCTAssertEqual(try StorageManager.capacity(at:root).reserve,10_000_000_000)
+            try StorageManager.$processingRoot.withValue(root) {
+                try StorageManager.$capacityOverride.withValue({10_000_000_100}) {
+                    XCTAssertNoThrow(try Persistence.checkDisk(at:media,requiredBytes:100))
+                    XCTAssertThrowsError(try Persistence.checkDisk(at:media,requiredBytes:101)) { error in
+                        XCTAssertEqual((error as? StorageBlocked)?.required,10_000_000_101)
+                    }
+                }
+            }
             XCTAssertThrowsError(try StorageManager.checkCapacity(at:root,requiredBytes:100,available:10_000_000_099)) {error in
                 XCTAssertEqual((error as? StorageBlocked)?.required,10_000_000_100)
             }

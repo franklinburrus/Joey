@@ -119,6 +119,12 @@ final class PresentationTests: XCTestCase {
         XCTAssertTrue(blocked.showsCancel)
         XCTAssertFalse(blocked.showsResume)
         XCTAssertEqual(JobPresentation.availableBytes(from:job.error),8_201_310_208)
+        // An automatic Joe turn can yield its worker while retaining the low-space checkpoint.
+        let deferred = JobPresentation(job:job).processControls(isRunning:false)
+        XCTAssertEqual(deferred.status,blocked.status)
+        XCTAssertFalse(deferred.showsCancel)
+        XCTAssertTrue(deferred.showsResume)
+
 
         // Cancellation persists Stopped before ownership releases.
         job.state = .cancelled

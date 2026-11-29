@@ -206,24 +206,42 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
             if joeResumeRequested {resumeJoeQueue(includeJoe:false)}
         }
     }
+    private func saveJoeQueueProgress() -> Bool {
+        do {
+            try saveJoe()
+            return true
+        } catch {
+            joeAutomation.enabled = false
+            self.error = "Automatic processing stopped: queue save failed. " + error.localizedDescription
+            return false
+        }
+    }
     func runJoeQueue(interleaved: Bool = false) async {
         guard !cancelling, !automationRunning, !busy, (!libraryBusy || interleaved), !preparingSource else {return}
         automationRunning = true;defer {automationRunning = false}
         // One attempt per queued episode per pass; failures remain for the next
         // periodic check or explicit Resume. Independent episodes can continue.
         let queued = joeAutomation.queue
-        let next = queued.first {$0.id == joeAutomation.nextInterleavedEpisodeID} ?? queued.first
-        let episodes = interleaved ? next.map {[$0]} ?? [] : queued
-        for episode in episodes {
+        guard !queued.isEmpty else {return}
+        let first: Int
+        if let previous = queued.firstIndex(where: {$0.id == joeAutomation.lastAttemptedEpisodeID}) {
+            first = (previous + 1) % queued.count
+        } else {
+            first = queued.firstIndex(where: {$0.id == joeAutomation.nextInterleavedEpisodeID}) ?? 0
+        }
+        for offset in 0..<(interleaved ? 1 : queued.count) {
             guard joeAutomation.enabled, !Task.isCancelled, !busy else {break}
-            if interleaved, let index = queued.firstIndex(where:{$0.id == episode.id}) {
-                // Advance on attempts, not only completion. Keep the cursor in
-                // the existing checkpoint so refresh/restart cannot starve peers.
-                joeAutomation.nextInterleavedEpisodeID = queued[(index+1) % queued.count].id
-            }
+            let index = (first + offset) % queued.count
+            let episode = queued[index]
+            guard joeAutomation.queue.contains(where: {$0.id == episode.id}) else {continue}
+            let prior = jobs.first {$0.request.sourceID == episode.id && $0.request.productionWorkflow == .joeBudden}
+            // Persist the turn before lookup or processing. A restart can then
+            // serve a newly queued peer even if the previous attempt never returned.
+            joeAutomation.lastAttemptedEpisodeID = episode.id
+            joeAutomation.nextInterleavedEpisodeID = queued[(index + 1) % queued.count].id
+            guard saveJoeQueueProgress() else {break}
+            if let prior,removedJobIDs.contains(prior.id) {continue}
             do {
-                let prior = jobs.first {$0.request.sourceID == episode.id && $0.request.productionWorkflow == .joeBudden}
-                if let prior,removedJobIDs.contains(prior.id) {continue}
                 if prior?.state != .completed || prior?.hasRequiredCompletionEvidence != true {
                     let request: JobRequest
                     if let prior {request = prior.request}
@@ -236,7 +254,7 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
                     }
                     try Task.checkCancellation()
                     guard joeAutomation.enabled, !busy else {break}
-                    start(request,automatic:true)
+                    start(request,automatic:true,waitForStorage:false)
                     if let processing = task {await waitForProcessing(processing)}
                 }
                 if let done = jobs.first(where:{$0.request.sourceID == episode.id && $0.request.productionWorkflow == .joeBudden}), done.state == .completed && done.hasRequiredCompletionEvidence {
@@ -248,13 +266,7 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
                 if error is CancellationError {break}
                 joeAutomation.lastError = error.localizedDescription
             }
-            do {try saveJoe()}
-            catch {
-                // Do not start more work if its durable queue cannot be saved.
-                joeAutomation.enabled = false
-                self.error = "Automatic processing stopped: queue save failed. " + error.localizedDescription
-                break
-            }
+            guard saveJoeQueueProgress() else {break}
             await runEmailItem(interleaved:interleaved)
         }
     }
@@ -343,7 +355,7 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
         }
         return start(job.request)
     }
-    @discardableResult func start(_ request: JobRequest, automatic: Bool = false,
+    @discardableResult func start(_ request: JobRequest, automatic: Bool = false, waitForStorage: Bool = true,
                                  admitLink: (@Sendable (JobRequest) async throws -> Void)? = nil) -> JobAcceptance {
         guard !removingJobs,!cancelling, !busy, (!libraryBusy || automatic), (!automationRunning || automatic) else {return .deferred}
         guard let coordinator else {return .unavailable}
@@ -360,7 +372,7 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
                 if !automatic {resumeJoeQueue()}
             }
             do {
-                let result = try await coordinator.run(request,admitLink:admitLink) { [weak self] job in
+                let result = try await coordinator.run(request,waitForStorage:waitForStorage,admitLink:admitLink) { [weak self] job in
                     await self?.receive(job, generation:generation)
                 }
                 receive(result,select:true,generation:generation)
