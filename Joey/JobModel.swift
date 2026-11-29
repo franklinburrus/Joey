@@ -565,8 +565,15 @@ enum JobAcceptance: Equatable {case accepted, deferred, unavailable}
             } catch {deliveryCheck = error.localizedDescription}
         }
     }
+    func localClipURL(_ job: JobRecord, _ clip: ClipRecord) -> URL? {
+        let checkpoint = root.appendingPathComponent("jobs/").appendingPathComponent(job.id)
+        guard let url = try? StorageManager.localMediaURL(checkpointDirectory:checkpoint,filename:clip.filename),
+              FileManager.default.fileExists(atPath:url.path) else {return nil}
+        return url
+    }
     func revealClip(_ job: JobRecord, _ clip: ClipRecord) {
-        NSWorkspace.shared.activateFileViewerSelecting([root.appendingPathComponent("jobs/"+job.id+"/"+clip.filename)])
+        guard let url = localClipURL(job,clip) else {return}
+        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
     func importProfile() {
         chooseFile { [weak self] path in

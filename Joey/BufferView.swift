@@ -214,9 +214,10 @@ struct BufferReadyView: View {
     }
 
     private func previewButton(_ row: Row) -> some View {
-        Button("Preview") {
-            NSWorkspace.shared.open(model.root.appendingPathComponent("jobs/\(row.job.id)/\(row.clip.filename)"))
-        }.controlSize(.large).font(JoeyTheme.font(14))
+        let local = model.localClipURL(row.job,row.clip)
+        return Button("Preview") {
+            if let local {NSWorkspace.shared.open(local)}
+        }.disabled(local == nil).controlSize(.large).font(JoeyTheme.font(14))
     }
 }
 

@@ -84,7 +84,10 @@ struct JobPresentation {
     var localPlaybackMessage: String? {
         guard completed, total > 0, let runtimeRoot else {return nil}
         let jobDirectory = runtimeRoot.appendingPathComponent("jobs/\(job.id)",isDirectory:true)
-        let missing = job.clips.filter {!FileManager.default.fileExists(atPath:jobDirectory.appendingPathComponent($0.filename).path)}.count
+        let missing = job.clips.filter { clip in
+            guard let url = try? StorageManager.localMediaURL(checkpointDirectory:jobDirectory,filename:clip.filename) else {return true}
+            return !FileManager.default.fileExists(atPath:url.path)
+        }.count
         guard missing > 0 else {return nil}
         return "Local playback unavailable for \(missing) of \(total) clips; verified Drive copies remain available."
     }

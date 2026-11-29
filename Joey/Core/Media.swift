@@ -98,7 +98,7 @@ public enum Media {
         // absolute timestamp, while MPEG-TS reports a span despite a nonzero
         // start. Prefer stream spans, or measure packet endpoints when absent.
         if media.contains(where:{Double(streams[$0].duration ?? "") == nil}) {
-            let packets = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-source-packets-"+UUID().uuidString)
+            let packets = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-source-packets-"+UUID().uuidString)
             defer {try? FileManager.default.removeItem(at:packets)}
             _ = try await Processes.run("ffprobe",["-v","error","-show_packets","-show_entries","packet=stream_index,pts_time,duration_time","-of","compact=p=0:nk=0",url.path],output:packets)
             var first: [Int:Double] = [:], last: [Int:Double] = [:]
@@ -152,7 +152,7 @@ public enum Media {
     /// rawvideo's stream header alone cannot prove that frame geometry stayed
     /// constant, and diagnostic logs are not a reliable machine-readable format.
     static func classificationProof(_ url: URL, hasAudio: Bool, sha256: String) async throws -> SourceClassificationProof {
-        let work = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-classification-"+UUID().uuidString)
+        let work = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-classification-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:work)}
         let hashes = work.appendingPathComponent("frames.sha256"), frames = work.appendingPathComponent("frames.txt")
@@ -430,7 +430,7 @@ public enum Media {
             let background = try AudioPresentation.background(artwork:artwork,title:clip.title,width:outputProfile.width,height:outputProfile.height)
             let backgroundURL = work.appendingPathComponent("background.png")
             try AudioPresentation.writePNG(background,to:backgroundURL)
-            let video = Persistence.activeRendersDirectory(fallback:work).appendingPathComponent("joey-audio-video-"+UUID().uuidString+".mp4")
+            let video = try Persistence.activeRendersDirectory(fallback:work).appendingPathComponent("joey-audio-video-"+UUID().uuidString+".mp4")
             defer {if video.deletingLastPathComponent().standardizedFileURL != work.standardizedFileURL {try? FileManager.default.removeItem(at:video)}}
             if FileManager.default.fileExists(atPath:video.path) { try FileManager.default.removeItem(at:video) }
             try await AudioPresentation.render(background:background,envelope:wave,owner:source.owner,duration:clip.expectedDuration,output:video)
@@ -648,7 +648,7 @@ public enum Media {
     private static func sourcePictureFrames(source: SourceRecord, origin: Double, interval: Interval,
                                             localTimes: [Double], width: Int, height: Int, comparison: String) async throws -> [Data] {
         guard let firstTime = localTimes.first, let lastTime = localTimes.last else {return []}
-        let work = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-picture-clock-"+UUID().uuidString)
+        let work = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-picture-clock-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:work)}
         let pixels = work.appendingPathComponent("frames.rgb"), clock = work.appendingPathComponent("frames.framecrc")

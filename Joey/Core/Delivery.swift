@@ -218,7 +218,7 @@ public actor DriveDelivery {
                 guard manifests.count == 1,let manifestID = manifests[0]["id"] as? String else {
                     throw JoeyError.dependency("Existing folder lacks verified job ownership, compatible manifest or recoverable empty-folder creation intent: \(id)")
                 }
-                let temporary = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
+                let temporary = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
                 defer {try? FileManager.default.removeItem(at:temporary)}
                 let info = try await metadata(manifestID)
                 guard info["parents"] as? [String] == [id],info["trashed"] as? Bool == false else {throw JoeyError.failed("Existing manifest location changed")}
@@ -600,7 +600,9 @@ public actor DriveDelivery {
         return url
     }
     private func readRemoteBytes(name: String, parent: String, expectedSHA: String, expectedMD5: String, expectedBytes: Int64) async throws {
-        let temporary = Persistence.activeTemporaryDirectory().appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
+        let temporaryDirectory = try Persistence.activeTemporaryDirectory()
+        try Persistence.checkDisk(at:temporaryDirectory,requiredBytes:expectedBytes)
+        let temporary = temporaryDirectory.appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:temporary)}
         _ = try await runReadHelper("rclone",["copyto",remote+":"+name,temporary.path,"--drive-root-folder-id",parent,"--retries","1","--transfers","1","--checkers","1"])
         let attrs = try FileManager.default.attributesOfItem(atPath:temporary.path)
@@ -627,9 +629,12 @@ public actor DriveDelivery {
                 name:archive.name,sha:archive.sha256,md5:archiveMD5,bytes:archive.bytes,
                 destination:nil,expectedPermissions:archivePermissions)
         }
+        let clipNames = Set(job.clips.map(\.filename))
         for receipt in job.clips.compactMap(\.drive) + Array(job.companions.values) {
             guard let md5 = receipt.md5,let fingerprint = receipt.permissionFingerprint else {throw JoeyError.failed("Saved filing receipt lacks integrity/access proof: \(receipt.id)")}
-            let localURL = directory.appendingPathComponent(receipt.name)
+            let localURL = clipNames.contains(receipt.name)
+                ? try StorageManager.localMediaURL(checkpointDirectory:directory,filename:receipt.name)
+                : directory.appendingPathComponent(receipt.name)
             let local = try optionalRegularFile(localURL)
             _ = try await verify(id:receipt.id,local:local,parent:folder,
                 name:receipt.name,sha:receipt.sha256,md5:md5,bytes:receipt.bytes,destination:destination,expectedPermissions:fingerprint)

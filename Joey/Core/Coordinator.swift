@@ -131,8 +131,11 @@ public actor Coordinator {
             }
             guard copyExisting else {return prior}
             try Persistence.checkDisk(at:directory,requiredBytes:source.bytes)
-            try FileManager.default.copyItem(at:prior,to:target)
-            try validate(target)
+            let partial = directory.appendingPathComponent(".original-copy-"+UUID().uuidString)
+            defer {try? FileManager.default.removeItem(at:partial)}
+            try FileManager.default.copyItem(at:prior,to:partial)
+            try validate(partial)
+            try FileManager.default.moveItem(at:partial,to:target)
             return target
         }
         guard errno == ENOENT else {throw NSError(domain:NSPOSIXErrorDomain,code:Int(errno))}
@@ -272,7 +275,24 @@ public actor Coordinator {
         if matches.isEmpty,FileManager.default.fileExists(atPath:checkpoint.path) {
             throw JoeyError.invalid("Existing checkpoint at stable job identity cannot be reconciled; preserve it for recovery")
         }
-        var job = matches.first ?? JobRecord(id:id,request:supplied)
+        let existing = matches.first
+        let job = existing ?? JobRecord(id:id,request:supplied)
+        let mediaPath = try StorageManager.mediaDirectoryPath(root:root,jobID:id)
+        return try await StorageManager.$jobMediaDirectory.withValue(mediaPath.path == dir.path ? nil : mediaPath) {
+            try await process(job, isNew:existing == nil, supplied:supplied, estimatedDuration:estimatedDuration,
+                              checkpoint:checkpoint, mediaPath:mediaPath, lock:lock, admitLink:admitLink, progress:progress)
+        }
+    }
+
+    private func process(_ savedJob: JobRecord, isNew: Bool, supplied: JobRequest, estimatedDuration: Double?,
+                         checkpoint: URL, mediaPath: URL, lock: ProcessingLock,
+                         admitLink: (@Sendable (JobRequest) async throws -> Void)?,
+                         progress: @escaping @Sendable (JobRecord) async throws -> Void) async throws -> JobRecord {
+        var job = savedJob
+        let id = job.id, dir = checkpoint.deletingLastPathComponent()
+        func existingMedia(_ filename: String) throws -> URL {
+            try StorageManager.existingMediaURL(filename:filename,mediaDirectory:mediaPath,checkpointDirectory:dir)
+        }
         guard try !JobQueue.removedIDs(root:root).contains(id) else {
             throw JoeyError.dependency("This job was removed from the queue. Restore it from Removed Jobs before resuming; saved files and delivery records are retained.")
         }
@@ -282,21 +302,10 @@ public actor Coordinator {
         // without leaving a resumable checkpoint orphaned from its mail ledger.
         try await admitLink?(request)
         let config = try Configuration.load(root:root,discoverTranscription:job.state != .completed && job.completionReconciliationRequired != true && request.transcriptPolicy != .modelIndependent)
-        let storage = try StorageManager(root:root,lock:lock)
-        if job.state != .completed,StorageManager.automaticCleanupEnabled(root:root) {
-            do {
-                let cleaned = try storage.clean()
-                if !cleaned.errors.isEmpty {
-                    job.storageWarnings = (job.storageWarnings ?? []) + cleaned.errors
-                }
-            } catch {
-                job.storageWarnings = (job.storageWarnings ?? []) + [error.localizedDescription]
-            }
-        }
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         // Persist a crash-safe scaffold immediately after email freeze / admission
         // so a request/jobID mapping cannot exist without a recoverable checkpoint.
-        if matches.isEmpty, !FileManager.default.fileExists(atPath:checkpoint.path) {
+        if isNew, !FileManager.default.fileExists(atPath:checkpoint.path) {
             job.state = .processing
             job.stage = "admitted"
             job.updatedAt = Date()
@@ -341,6 +350,9 @@ public actor Coordinator {
                 } else {
                     try job.validateAcceptedPlan()
                 }
+                // Reconciliation helpers can require a guarded temporary download even
+                // when this completed legacy job has never had an external media folder.
+                _ = try StorageManager.mediaDirectory(root:root,jobID:id)
                 job.completionManifestValidated = true
                 let delivery: any CoordinatorDelivery = try Self.deliveryOverride ?? DriveDelivery(remote:config.rcloneRemote)
                 // Persist the recovery route before any externally visible
@@ -379,14 +391,16 @@ public actor Coordinator {
                 job.state = .completed; job.stage = "complete"; job.error = nil
                 job.completionReconciliationRequired = nil
                 job.completionManifestValidated = nil
-                try await save(); completedReadbackPassed = true
+                job.updatedAt = Date(); try Persistence.save(job,to:checkpoint)
+                completedReadbackPassed = true
+                try await progress(job)
                 return job
             }
             if reopeningCompleted {
                 guard job.hasRequiredCompletionEvidence else {throw JoeyError.failed("Completed checkpoint lacks required delivery evidence")}
                 try Records.validateSavedManifest(job:job,directory:dir)
                 for clip in job.clips {
-                    let local = dir.appendingPathComponent(clip.filename)
+                    let local = try existingMedia(clip.filename)
                     if FileManager.default.fileExists(atPath:local.path) {
                         guard try Integrity.sha256(local) == clip.sha256 else {throw JoeyError.failed("Completed output changed: \(clip.filename)")}
                     }
@@ -403,6 +417,7 @@ public actor Coordinator {
                 if job.request != previous || reconciled {try await save()}
                 if job.postDeliveryMediaCleanup != nil {
                     do {
+                        let storage = try StorageManager(root:root,lock:lock)
                         try storage.resumePostDeliveryMediaCleanup(job:&job,checkpoint:checkpoint)
                     } catch {
                         job.storageWarnings = (job.storageWarnings ?? []) + ["Post-delivery media cleanup remains resumable: "+error.localizedDescription]
@@ -417,6 +432,18 @@ public actor Coordinator {
             let delivery: any CoordinatorDelivery = try Self.deliveryOverride ?? DriveDelivery(remote:config.rcloneRemote)
             job.error = nil; job.storageRequiredBytes = nil;job.state = .processing; job.stage = "source"; try await save()
             try authorizeNewOperation()
+            let mediaDir = try StorageManager.mediaDirectory(root:root,jobID:id)
+            let storage = try StorageManager(root:root,lock:lock)
+            if StorageManager.automaticCleanupEnabled(root:root) {
+                do {
+                    let cleaned = try storage.clean()
+                    if !cleaned.errors.isEmpty {
+                        job.storageWarnings = (job.storageWarnings ?? []) + cleaned.errors
+                    }
+                } catch {
+                    job.storageWarnings = (job.storageWarnings ?? []) + [error.localizedDescription]
+                }
+            }
             if job.source == nil, let duration = estimatedDuration ?? request.expectedDuration {
                 guard duration.isFinite,duration > 0,duration < 1_000_000 else {throw JoeyError.invalid("Invalid episode duration for storage admission")}
             }
@@ -444,7 +471,7 @@ public actor Coordinator {
                 if FileManager.default.fileExists(atPath:prior.path) {
                     sourceURL = URL(fileURLWithPath:prior.path)
                 } else {
-                    sourceURL = try await Self.materializeReusableSource(prior,directory:dir,
+                    sourceURL = try await Self.materializeReusableSource(prior,directory:mediaDir,
                         expectedSHA256:request.expectedSourceSHA256 ?? prior.sha256,
                         archiveFallback:request.archiveReference ?? prior.archiveReference) {reference,directory in
                             try await delivery.downloadOriginal(reference:reference,directory:directory)
@@ -453,18 +480,21 @@ public actor Coordinator {
                 }
             }
             else if request.localPath == nil, let prior = reusable?.source {
-                sourceURL = try await Self.materializeReusableSource(prior,directory:dir,
+                sourceURL = try await Self.materializeReusableSource(prior,directory:mediaDir,
                     expectedSHA256:request.expectedSourceSHA256,archiveFallback:request.archiveReference,
-                    copyExisting:reusable?.request.localPath != nil) {reference,directory in
+                    copyExisting:mediaDir.path != dir.path || reusable?.request.localPath != nil) {reference,directory in
                         try await delivery.downloadOriginal(reference:reference,directory:directory)
                     }
                 var copy = prior; copy.title = request.title; copy.episodeDate = request.episodeDate
                 copy.path = sourceURL.path;copy.authorizationBasis = request.authorizationBasis; job.source = copy
                 reusableTranscript = reusable?.transcript
             } else if request.localPath == nil, let archive = request.archiveReference {
-                sourceURL = try await delivery.downloadOriginal(reference:archive,directory:dir)
+                sourceURL = try await delivery.downloadOriginal(reference:archive,directory:mediaDir)
+            } else if request.localPath == nil, dir.path != mediaDir.path,
+                      let legacy = try await Acquisition.completedOriginal(request,directory:dir) {
+                sourceURL = legacy
             } else {
-                sourceURL = try await Acquisition.acquire(request,directory:dir)
+                sourceURL = try await Acquisition.acquire(request,directory:mediaDir)
             }
             if let source = job.source {
                 guard source.path == sourceURL.path, try Integrity.sha256(sourceURL) == source.sha256 else {throw JoeyError.failed("Original source changed; preserved job cannot silently switch inputs")}
@@ -493,7 +523,7 @@ public actor Coordinator {
             }
             if let transcript = reusableTranscript {
                 try transcript.validate(sourceID:source.id,sha256:source.sha256,duration:source.duration)
-                try Persistence.save(transcript,to:dir.appendingPathComponent("transcript.json"))
+                try Persistence.save(transcript,to:mediaDir.appendingPathComponent("transcript.json"))
             }
             // Accepted recovery follows each hash-bound saved canvas, not the
             // recipe for a new render. Receipts predating framing evidence use
@@ -501,12 +531,12 @@ public actor Coordinator {
             // operation and preserve accepted evidence if recovery fails.
             job.stage = "accepted export verification"
             validatingAcceptedPlan = true
-            var needsRender = job.clips.isEmpty
+            var remaining = job.clips.isEmpty ? source.duration : 0
             for clip in job.clips {
-                let output = dir.appendingPathComponent(clip.filename)
+                let output = try existingMedia(clip.filename)
                 guard clip.qa?.passed == true,clip.qa?.outputSHA256 == clip.sha256,
                       let hash = clip.sha256,(try? Integrity.sha256(output)) == hash else {
-                    needsRender = true;continue
+                    remaining += clip.expectedDuration;continue
                 }
                 if let canvas = clip.qa?.acceptedCanvas {
                     _ = try request.profile.acceptedOutputProfile(width:canvas.width,height:canvas.height)
@@ -519,9 +549,8 @@ public actor Coordinator {
                     _ = try request.profile.acceptedOutputProfile(width:width,height:height)
                 }
             }
-            if needsRender {_ = try request.profile.outputProfile(for:source.kind)}
+            if remaining > 0 {_ = try request.profile.outputProfile(for:source.kind)}
             validatingAcceptedPlan = false
-            let remaining = job.clips.isEmpty ? source.duration : job.clips.filter {$0.qa?.passed != true}.reduce(0) {$0+$1.expectedDuration}
             if remaining > 0 {
                 try Persistence.checkDisk(at:root,requiredBytes:StorageManager.peakBytes(duration:remaining,sourceBytes:0,clipDuration:min(remaining,request.profile.maxDuration),audio:source.kind == .audio))
             }
@@ -533,17 +562,18 @@ public actor Coordinator {
                 job.source = source;try await save()
             }
             if request.productionWorkflow == .taxstoneLibrary,
+               !FileManager.default.fileExists(atPath:mediaDir.appendingPathComponent("transcript.json").path),
                !FileManager.default.fileExists(atPath:dir.appendingPathComponent("transcript.json").path),
                let entry = try TaxstoneEvidence.load().first(where:{"soundcloud:"+$0.trackID == source.id}),
                entry.transcript != nil {
-                _ = try TaxstoneEvidence.convertTranscript(entry,source:source,to:dir.appendingPathComponent("transcript.json"))
+                _ = try TaxstoneEvidence.convertTranscript(entry,source:source,to:mediaDir.appendingPathComponent("transcript.json"))
             }
             // Persisted deterministic plans never silently acquire editorial
             // approval merely because a transcript later appears on disk.
             if job.planningBasis != .deterministicTime {
                 job.stage = "transcription"; try await save()
                 try Task.checkCancellation()
-                job.transcript = try await Acquisition.transcript(source:source,request:request,configuration:config,directory:dir)
+                job.transcript = try await Acquisition.transcript(source:source,request:request,configuration:config,directory:mediaDir,legacyDirectory:dir)
                 try await save()
             }
             if job.clips.isEmpty {
@@ -552,7 +582,7 @@ public actor Coordinator {
                 if let transcript = job.transcript {
                     job.exclusions = Editorial.exclusions(request,transcript:transcript)
                     if request.productionWorkflow == .taxstoneLibrary,request.taxstoneReuse?.isEmpty == false {
-                        job.clips = try await TaxstoneReuse.plan(request:request,source:source,transcript:transcript,exclusions:job.exclusions,provider:delivery,directory:dir)
+                        job.clips = try await TaxstoneReuse.plan(request:request,source:source,transcript:transcript,exclusions:job.exclusions,provider:delivery,directory:mediaDir,evidenceDirectory:dir)
                     } else {job.clips = try Editorial.plan(request:request,source:source,transcript:transcript,exclusions:job.exclusions)}
                     job.planningBasis = .transcriptAssisted
                 } else {
@@ -568,8 +598,10 @@ public actor Coordinator {
             var failures: [String] = []
             for index in job.clips.indices {
                 try Task.checkCancellation()
-                let clip = job.clips[index], output = dir.appendingPathComponent(clip.filename)
-                if clip.qa?.passed == true, let sha = clip.sha256, (try? Integrity.sha256(output)) == sha {continue}
+                let clip = job.clips[index]
+                let existing = try existingMedia(clip.filename)
+                if clip.qa?.passed == true, let sha = clip.sha256, (try? Integrity.sha256(existing)) == sha {continue}
+                let output = mediaDir.appendingPathComponent(clip.filename)
                 // Keep any prior acceptance binding until the clip is replaced and
                 // the full plan is rebound after all accepted clips pass.
                 if source.kind == .audio, !artworkValidated {
@@ -605,20 +637,12 @@ public actor Coordinator {
                     if request.productionWorkflow == .joeBudden,branding == nil {branding = try JoeBranding.load(root:root)}
                     let render: RenderReceipt
                     var prevalidatedQA: QAReport?
-                    let priorCandidates = ((try? FileManager.default.contentsOfDirectory(
-                        at:work.deletingLastPathComponent(),
-                        includingPropertiesForKeys:[.contentModificationDateKey],
-                        options:.skipsHiddenFiles
-                    ))?.filter {
-                        $0.standardizedFileURL != work.standardizedFileURL &&
-                        FileManager.default.fileExists(atPath:$0.appendingPathComponent("render.partial.mp4").path) &&
-                        FileManager.default.fileExists(atPath:$0.appendingPathComponent("render.json").path)
-                    }.sorted {
-                        let a = (try? $0.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        let b = (try? $1.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-                        return a > b
-                    } ?? [])
-                    let candidateDirs = [work] + Array(priorCandidates.prefix(1))
+                    let priorCandidates = try storage.priorAttemptDirectories(jobID:job.id,clipID:clip.id,excluding:work)
+                    let reusableCandidate = priorCandidates.first { candidate in
+                        (try? StorageManager.noLinks(candidate.appendingPathComponent("render.partial.mp4"))) != nil &&
+                        (try? StorageManager.noLinks(candidate.appendingPathComponent("render.json"))) != nil
+                    }
+                    let candidateDirs = [work] + [reusableCandidate].compactMap { $0 }
                     var reused: (RenderReceipt, QAReport)?
                     for candidate in candidateDirs {
                         let candidatePartial = candidate.appendingPathComponent("render.partial.mp4")
@@ -675,9 +699,15 @@ public actor Coordinator {
                     if !job.unavailableTranscriptFeatures.isEmpty {
                         qa.limitations += job.unavailableTranscriptFeatures.map {"UNAVAILABLE: "+$0}
                     }
+                    if existing.path != output.path {
+                        // This legacy clip needs replacement. Keep its bytes on the original
+                        // volume, then promote the newly verified file on the media volume.
+                        let backup = existing.deletingLastPathComponent().appendingPathComponent("preserved-"+UUID().uuidString+"-"+clip.filename)
+                        try FileManager.default.moveItem(at:existing,to:backup)
+                    }
                     if FileManager.default.fileExists(atPath:output.path) {
                         if try Integrity.sha256(output) != qa.outputSHA256 {
-                            let preserved = dir.appendingPathComponent("preserved-"+UUID().uuidString+"-"+clip.filename)
+                            let preserved = mediaDir.appendingPathComponent("preserved-"+UUID().uuidString+"-"+clip.filename)
                             try FileManager.default.moveItem(at:output,to:preserved)
                         } else {try FileManager.default.removeItem(at:partial)}
                     }
@@ -750,7 +780,7 @@ public actor Coordinator {
                 do {
                     job.stage = "Drive clip \(job.clips[index].id)"; try await save()
                     try authorizeNewOperation()
-                    let receipt = try await delivery.upload(dir.appendingPathComponent(job.clips[index].filename),name:nil,parent:folder,destination:destination,replaceCompanion:false)
+                    let receipt = try await delivery.upload(try existingMedia(job.clips[index].filename),name:nil,parent:folder,destination:destination,replaceCompanion:false)
                     guard receipt.parent == folder, receipt.destination == destination else {throw JoeyError.failed("Clip receipt has the wrong episode parent or destination")}
                     try Self.acceptDelivery(receipt,for:&job.clips[index])
                     try await save()
@@ -788,10 +818,16 @@ public actor Coordinator {
             guard job.hasRequiredCompletionEvidence else {throw JoeyError.failed("Required completion evidence is missing or incorrectly routed")}
             try await delivery.verifyPackage(job:job,directory:dir)
             job.state = .completed; job.stage = "complete"; job.error = nil
-            job.postDeliveryMediaCleanup = try storage.preparePostDeliveryMediaCleanup(job:job,directory:dir)
+            do {
+                job.postDeliveryMediaCleanup = try storage.preparePostDeliveryMediaCleanup(job:job,directory:dir)
+            } catch {
+                job.postDeliveryMediaCleanup = nil
+                job.storageWarnings = (job.storageWarnings ?? []) + ["Local media retained: cleanup ownership could not be captured after verified delivery. "+error.localizedDescription]
+            }
             job.updatedAt = Date();try Persistence.save(job,to:checkpoint)
             completedReadbackPassed = true
             try await progress(job)
+            guard job.postDeliveryMediaCleanup != nil else {return job}
             do {
                 try storage.resumePostDeliveryMediaCleanup(job:&job,checkpoint:checkpoint)
                 if StorageManager.automaticCleanupEnabled(root:root) {_ = try? storage.clean()}

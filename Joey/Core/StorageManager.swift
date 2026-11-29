@@ -56,6 +56,10 @@ struct ScratchAttempt: Codable {
 public final class StorageManager {
     private enum MediaRemovalResult {case removed(Int64), absent, retained(String)}
     @TaskLocal public static var processingRoot: URL?
+    // The processing lock always belongs to the durable root, even when the
+    // current job writes its payloads to another volume.
+    @TaskLocal static var jobMediaDirectory: URL?
+    @TaskLocal static var testMediaWorkspace: URL?
     @TaskLocal static var testMediaEvictionStopAfterUnlink: Int?
     // Internal dependency injection for isolated capacity/recovery tests. The
     // native application never overrides the real filesystem measurement.
@@ -65,7 +69,7 @@ public final class StorageManager {
     private let scratchRoot: URL
     private let lock: ProcessingLock
     private let fm = FileManager.default
-    private static let gib: Int64 = 1024*1024*1024
+    static let reserveBytes: Int64 = 10_000_000_000
     // These are the pipeline's expendable products, not filename-based authority:
     // a fresh directory receipt, lifecycle, job and inode/hash checks are also required.
     private static let scratchNames: Set<String> = ["render.partial.mp4","render.json","selected.wav","selected-with-outro.wav","audio-video.mp4","background.png","expected-artwork.png","expected-picture.gray","actual-picture.gray","expected-picture.rgb","actual-picture.rgb","expected-source.wav","final-audio.m4a","final-waveform.f32","qa-actual.f32","qa-art.raw","qa-expected.f32","qa-wave.f32","qa-wave.rgb","waveform.f32"]
@@ -85,15 +89,106 @@ public final class StorageManager {
         try Self.noLinks(self.root)
         try Self.noLinks(self.scratchRoot)
     }
-    static func resolveScratchRoot(for canonicalRoot: URL) throws -> URL {
-        let defaultCanonical = (try? Self.canonicalRoot(Persistence.defaultRoot)) ?? Persistence.defaultRoot.standardizedFileURL
-        if canonicalRoot.standardizedFileURL == defaultCanonical.standardizedFileURL ||
-           ProcessInfo.processInfo.environment["JOEY_USE_SCRATCH_SSD"] == "1" {
-            let ws = try Persistence.requireScratchWorkspace()
-            return try Self.canonicalRoot(ws.scratch)
-        }
-        return canonicalRoot
+    private static func externalWorkspace(for root: URL) -> URL? {
+        if let testMediaWorkspace {return testMediaWorkspace}
+        let env = ProcessInfo.processInfo.environment
+        guard Persistence.shouldUseScratchWorkspace() else {return nil}
+        let production = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Joey Native")
+        guard env["JOEY_USE_SCRATCH_SSD"] == "1" || root.standardizedFileURL.path == production.standardizedFileURL.path else {return nil}
+        return Persistence.scratchWorkspaceRoot
     }
+
+    static func resolveScratchRoot(for root: URL) throws -> URL {
+        guard let workspace = externalWorkspace(for:root) else {return root}
+        if testMediaWorkspace == nil {return try Persistence.checkedScratchRoot()}
+        try noLinks(workspace)
+        return workspace
+    }
+
+    /// Build a nominal path without requiring the media disk for recap or inventory.
+    static func mediaDirectoryPath(root: URL, jobID: String) throws -> URL {
+        guard component(jobID) else {throw JoeyError.invalid("Invalid media job identity")}
+        return (externalWorkspace(for:root) ?? root).appendingPathComponent("jobs").appendingPathComponent(jobID,isDirectory:true)
+    }
+
+    static func mediaDirectory(root: URL, jobID: String) throws -> URL {
+        let base = try resolveScratchRoot(for:canonicalRoot(root))
+        guard component(jobID) else {throw JoeyError.invalid("Invalid media job identity")}
+        let directory = try ensureDirectory(below:base,components:["jobs",jobID])
+        if externalWorkspace(for:root) != nil {
+            for component in ["scratch","renders","tmp"] {_ = try ensureDirectory(below:directory,components:[component])}
+        }
+        return directory
+    }
+
+    /// Open every component relative to a verified directory descriptor.
+    /// A dangling symlink is an error even when fileExists would report false.
+    static func ensureDirectory(below anchor: URL, components: [String]) throws -> URL {
+        var fd = try openDirectory(anchor)
+        defer {Darwin.close(fd)}
+        var anchorStat = stat()
+        guard fstat(fd,&anchorStat) == 0 else {throw POSIXError(.EIO)}
+        let mount = Persistence.scratchMountPoint
+        if anchor.path == mount.path || anchor.path.hasPrefix(mount.path+"/") {
+            var mounted = stat(),parent = stat()
+            guard lstat(mount.path,&mounted) == 0,(mounted.st_mode & S_IFMT) == S_IFDIR,
+                  lstat(mount.deletingLastPathComponent().path,&parent) == 0,
+                  mounted.st_dev != parent.st_dev,anchorStat.st_dev == mounted.st_dev else {
+                throw JoeyError.dependency("External media scratch volume /Volumes/Scratch is not mounted")
+            }
+        }
+        var result = anchor
+        for name in components {
+            guard component(name) else {throw JoeyError.invalid("Invalid media directory component")}
+            if mkdirat(fd,name,0o700) != 0 && errno != EEXIST {throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)}
+            let next = openat(fd,name,O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+            guard next >= 0 else {throw JoeyError.invalid("Unsafe or inaccessible media directory: "+name)}
+            Darwin.close(fd);fd = next
+            var st = stat()
+            guard fstat(fd,&st) == 0,st.st_dev == anchorStat.st_dev else {throw JoeyError.invalid("Media directory changed volumes")}
+            result.appendPathComponent(name,isDirectory:true)
+        }
+        return result
+    }
+
+    public static func localMediaURL(checkpointDirectory: URL, filename: String) throws -> URL {
+        let jobs = checkpointDirectory.deletingLastPathComponent()
+        guard jobs.lastPathComponent == "jobs" else {
+            let base = (try? canonicalRoot(checkpointDirectory)) ?? checkpointDirectory
+            return try existingMediaURL(filename:filename,mediaDirectory:base,checkpointDirectory:base)
+        }
+        let root = jobs.deletingLastPathComponent()
+        // Normalize standard macOS /var and /tmp aliases at the configured root;
+        // links below the root are validated, never followed.
+        let base = (try? canonicalRoot(root)) ?? root
+        let durable = base.appendingPathComponent("jobs").appendingPathComponent(checkpointDirectory.lastPathComponent)
+        let media = try mediaDirectoryPath(root:base,jobID:checkpointDirectory.lastPathComponent)
+        return try existingMediaURL(filename:filename,mediaDirectory:media,checkpointDirectory:durable)
+    }
+
+    static func existingMediaURL(filename: String, mediaDirectory: URL, checkpointDirectory: URL) throws -> URL {
+        guard component(filename) else {throw JoeyError.invalid("Invalid job media filename")}
+        let preferred = mediaDirectory.appendingPathComponent(filename)
+        let legacy = checkpointDirectory.appendingPathComponent(filename)
+        func exists(_ url: URL) throws -> Bool {
+            var st = stat()
+            guard lstat(url.path,&st) == 0 else {
+                if errno == ENOENT {return false}
+                throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EIO)
+            }
+            try noLinks(url)
+            guard (st.st_mode & S_IFMT) == S_IFREG else {throw JoeyError.invalid("Job media is not a regular file")}
+            return true
+        }
+        if preferred.path == legacy.path {_ = try exists(preferred);return preferred}
+        let onScratch = preferred.path.hasPrefix(Persistence.scratchWorkspaceRoot.path+"/")
+        let hasLegacy = try exists(legacy)
+        if onScratch && !Persistence.isScratchMounted() {return legacy}
+        let hasPreferred = try exists(preferred)
+        guard !(hasPreferred && hasLegacy) else {throw JoeyError.invalid("Both legacy and active job media exist for "+filename)}
+        return hasLegacy ? legacy : preferred
+    }
+
     static func canonicalRoot(_ url: URL) throws -> URL {
         guard let path = realpath(url.path,nil) else {throw JoeyError.invalid("Working storage root is missing")}
         defer {free(path)}
@@ -154,12 +249,26 @@ public final class StorageManager {
         return hash.finalize().map {String(format:"%02x",$0)}.joined() == file.sha256
     }
     public static func capacity(at url: URL) throws -> (free: Int64, reserve: Int64) {
-        let a = try FileManager.default.attributesOfFileSystem(forPath:url.path)
-        guard let free = (a[.systemFreeSize] as? NSNumber)?.int64Value,
-              let total = (a[.systemSize] as? NSNumber)?.int64Value else {throw JoeyError.dependency("Cannot measure Joey working-volume capacity")}
-        // Reserve scales with the volume, bounded to leave macOS usable on both
-        // small and large disks. Purgeable/cloud bytes are not counted as free.
-        return (capacityOverride?() ?? free,max(2*gib,min(8*gib,total/100)))
+        // Worker checks pass the durable lock root, admission checks can pass a
+        // nested media directory. Both must query the same mounted filesystem.
+        let measurement: URL
+        let path = url.standardizedFileURL.path
+        if path == Persistence.scratchMountPoint.path || path.hasPrefix(Persistence.scratchMountPoint.path+"/") {
+            measurement = try Persistence.checkedScratchRoot()
+        } else if let root = processingRoot {
+            measurement = try resolveScratchRoot(for:canonicalRoot(root))
+        } else {
+            measurement = try resolveScratchRoot(for:canonicalRoot(url))
+        }
+        return (try freeBytes(on:measurement),reserveBytes)
+    }
+
+    private static func freeBytes(on directory: URL) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfFileSystem(forPath:directory.path)
+        guard let free = (attributes[.systemFreeSize] as? NSNumber)?.int64Value else {
+            throw JoeyError.dependency("Cannot measure Joey working-volume capacity")
+        }
+        return capacityOverride?() ?? free
     }
     public static func checkCapacity(at url: URL, requiredBytes: Int64, available: Int64? = nil, reserve: Int64? = nil) throws {
         guard requiredBytes >= 0, requiredBytes <= Int64.max/2 else {throw JoeyError.invalid("Invalid storage estimate")}
@@ -179,23 +288,38 @@ public final class StorageManager {
     }
     private func work(_ a: ScratchAttempt) throws -> URL {
         guard a.version == 1, Self.component(a.jobID), a.clipID > 0, UUID(uuidString:a.id) != nil else {throw JoeyError.invalid("Invalid scratch identity")}
-        let url = scratchRoot.appendingPathComponent("jobs/\(a.jobID)/scratch/\(a.clipID)/\(a.id)")
-        try Self.noLinks(url)
-        var st = stat()
-        guard lstat(url.path,&st) == 0, (st.st_mode & S_IFMT) == S_IFDIR,
-              UInt64(st.st_ino) == a.inode, st.st_dev == a.device else {throw JoeyError.invalid("Scratch directory identity changed")}
-        return url
+        let relative = "jobs/\(a.jobID)/scratch/\(a.clipID)/\(a.id)"
+        let bases = scratchRoot.path == root.path ? [root] : [scratchRoot,scratchRoot.appendingPathComponent("scratch"),root]
+        for base in bases {
+            let url = base.appendingPathComponent(relative)
+            var st = stat()
+            guard lstat(url.path,&st) == 0,(st.st_mode & S_IFMT) == S_IFDIR,
+                  UInt64(st.st_ino) == a.inode,st.st_dev == a.device else {continue}
+            try Self.noLinks(url)
+            return url
+        }
+        throw JoeyError.invalid("Scratch directory identity changed")
+    }
+
+    func priorAttemptDirectories(jobID: String, clipID: Int, excluding: URL) throws -> [URL] {
+        guard Self.component(jobID),clipID > 0 else {throw JoeyError.invalid("Invalid scratch owner")}
+        let dir = root.appendingPathComponent("jobs/\(jobID)/storage-attempts")
+        try Self.noLinks(dir)
+        let receipts = try fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:nil,options:.skipsHiddenFiles)
+        var candidates: [(url: URL, date: Date)] = []
+        for receipt in receipts where UUID(uuidString:receipt.deletingPathExtension().lastPathComponent) != nil {
+            guard (try? Self.noLinks(receipt)) != nil,let a: ScratchAttempt = try? Persistence.load(receipt),
+                  a.jobID == jobID,a.clipID == clipID,!a.removed,receiptURL(a).path == receipt.path,
+                  let url = try? work(a),url.path != excluding.path,
+                  let date = try? receipt.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate else {continue}
+            candidates.append((url,date))
+        }
+        return candidates.sorted {$0.date > $1.date}.map(\.url)
     }
     private func receiptURL(_ a: ScratchAttempt) -> URL {root.appendingPathComponent("jobs/\(a.jobID)/storage-attempts/\(a.id).json")}
     func begin(jobID: String, clipID: Int) throws -> URL {
         guard Self.component(jobID),clipID > 0 else {throw JoeyError.invalid("Invalid scratch owner")}
-        let parent = scratchRoot.appendingPathComponent("jobs/\(jobID)/scratch/\(clipID)")
-        // Check existing ancestors before any recursive creation.
-        var ancestor = parent
-        while !fm.fileExists(atPath:ancestor.path) {ancestor.deleteLastPathComponent()}
-        try Self.noLinks(ancestor)
-        try fm.createDirectory(at:parent,withIntermediateDirectories:true)
-        try Self.noLinks(parent)
+        let parent = try Self.ensureDirectory(below:scratchRoot,components:["jobs",jobID,"scratch",String(clipID)])
         let id = UUID().uuidString, url = parent.appendingPathComponent(id)
         try fm.createDirectory(at:url,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         var st = stat();guard lstat(url.path,&st) == 0 else {throw JoeyError.failed("Cannot identify scratch")}
@@ -262,7 +386,7 @@ public final class StorageManager {
         guard job.id == a.jobID, let clip = job.clips.first(where:{$0.id == a.clipID}),
               clip.qa?.passed == true,let hash = clip.sha256,clip.qa?.outputSHA256 == hash,
               Self.component(clip.filename) else {return false}
-        let output = jobDir.appendingPathComponent(clip.filename)
+        let output = try Self.localMediaURL(checkpointDirectory:jobDir,filename:clip.filename)
         if fm.fileExists(atPath:output.path) {
             try Self.noLinks(output)
             guard try Integrity.sha256(output) == hash else {return false}
@@ -425,6 +549,15 @@ public final class StorageManager {
         guard lstat(directory.path,&directoryStat) == 0,(directoryStat.st_mode & S_IFMT) == S_IFDIR else {
             throw JoeyError.failed("Completed job directory identity is unavailable")
         }
+        let media = try Self.mediaDirectoryPath(root:root,jobID:job.id)
+        var mediaStat = stat()
+        let split = media.path != directory.path
+        if split {
+            try Self.noLinks(media)
+            guard lstat(media.path,&mediaStat) == 0,(mediaStat.st_mode & S_IFMT) == S_IFDIR else {
+                throw JoeyError.failed("Completed media directory identity is unavailable")
+            }
+        }
         let archiveReady = Records.archiveReceiptMatchesSource(source) &&
             !((job.clips.compactMap {$0.drive?.id} + Array(job.companions.values.map(\.id))).contains(source.archiveReceipt?.id ?? ""))
         let archiveID = source.archiveReceipt?.id
@@ -438,10 +571,18 @@ public final class StorageManager {
                 reason:"Verified full-source Drive archive identity/readback is missing or mismatched"))
         } else {
             files.append(captureMediaFile(path:source.path,role:.sourceWorkingCopy,driveID:archiveID,
-                expectedBytes:source.bytes,expectedSHA256:source.sha256,directory:directory))
+                expectedBytes:source.bytes,expectedSHA256:source.sha256,
+                directory:URL(fileURLWithPath:source.path).deletingLastPathComponent().path == media.path ? media : directory))
         }
         for clip in job.clips {
-            let path = directory.appendingPathComponent(clip.filename).path
+            let url: URL
+            do {url = try Self.existingMediaURL(filename:clip.filename,mediaDirectory:media,checkpointDirectory:directory)}
+            catch {
+                files.append(retainedMediaFile(path:media.appendingPathComponent(clip.filename).path,role:.acceptedClip,
+                    driveID:clip.drive?.id,reason:"Clip location could not be established: "+error.localizedDescription))
+                continue
+            }
+            let path = url.path
             guard archiveReady,let receipt = clip.drive,receipt.name == clip.filename,
                   receipt.bytes == clip.bytes,receipt.sha256 == clip.sha256,
                   receipt.parent == job.folderID else {
@@ -450,15 +591,16 @@ public final class StorageManager {
                 continue
             }
             files.append(captureMediaFile(path:path,role:.acceptedClip,driveID:receipt.id,
-                expectedBytes:clip.bytes,expectedSHA256:clip.sha256,directory:directory))
+                expectedBytes:clip.bytes,expectedSHA256:clip.sha256,directory:url.deletingLastPathComponent()))
         }
-        return PostDeliveryMediaCleanup(jobID:job.id,sourceID:source.id,
+        return PostDeliveryMediaCleanup(version:split ? 2 : 1,jobID:job.id,sourceID:source.id,
             deliveryEvidenceSHA256:evidence,packageVerifiedAt:Date(),
-            directoryInode:UInt64(directoryStat.st_ino),directoryDevice:directoryStat.st_dev,files:files)
+            directoryInode:UInt64(directoryStat.st_ino),directoryDevice:directoryStat.st_dev,
+            mediaDirectoryInode:split ? UInt64(mediaStat.st_ino) : nil,mediaDirectoryDevice:split ? mediaStat.st_dev : nil,files:files)
     }
     func resumePostDeliveryMediaCleanup(job: inout JobRecord, checkpoint: URL) throws {
         guard var cleanup = job.postDeliveryMediaCleanup else {return}
-        guard cleanup.version == 1,cleanup.jobID == job.id,job.state == .completed,
+        guard (cleanup.version == 1 || cleanup.version == 2),cleanup.jobID == job.id,job.state == .completed,
               let source = job.source,cleanup.sourceID == source.id else {
             retainPendingMedia(in:&cleanup,reason:"Cleanup intent identity is invalid; local media preserved")
             job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint);return
@@ -480,15 +622,36 @@ public final class StorageManager {
                 retainPendingMedia(in:&cleanup,reason:"Job directory identity changed; local media preserved")
                 job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint);return
             }
+            var mediaFD: Int32 = -1
+            var mediaDirectory: URL?
+            defer {if mediaFD >= 0 {Darwin.close(mediaFD)}}
+            if cleanup.version == 2 {
+                let media = try Self.mediaDirectoryPath(root:root,jobID:job.id)
+                if media.path.hasPrefix(Persistence.scratchWorkspaceRoot.path+"/") {_ = try Persistence.checkedScratchRoot()}
+                mediaFD = try Self.openDirectory(media)
+                var st = stat()
+                guard media.path != jobDirectory.path,fstat(mediaFD,&st) == 0,
+                      UInt64(st.st_ino) == cleanup.mediaDirectoryInode,st.st_dev == cleanup.mediaDirectoryDevice else {
+                    retainPendingMedia(in:&cleanup,reason:"Media directory identity changed; local media preserved")
+                    job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint);return
+                }
+                mediaDirectory = media
+            }
             let workerLock = try ProcessingLock(directory:root,name:"storage-workers.lock")
             defer {withExtendedLifetime(workerLock) {}}
             cleanup.lastAttemptAt = Date()
-            if cleanup.freeBytesBefore == nil {cleanup.freeBytesBefore = try Self.capacity(at:root).free}
+            // Version 1 previously sampled the checkpoint filesystem. Keep that
+            // baseline on resume. Split receipts sample the media filesystem.
+            let measuredDirectory = mediaDirectory ?? jobDirectory
+            if cleanup.freeBytesBefore == nil {cleanup.freeBytesBefore = try Self.freeBytes(on:measuredDirectory)}
             job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint)
             var unlinksThisAttempt = 0
             for index in cleanup.files.indices where cleanup.files[index].outcome == .pending {
                 var item = cleanup.files[index]
-                guard mediaItemStillBound(item,job:job,directory:jobDirectory) else {
+                let parent = URL(fileURLWithPath:item.path).deletingLastPathComponent()
+                let isExternal = parent.path == mediaDirectory?.path
+                guard (isExternal || parent.path == jobDirectory.path),
+                      mediaItemStillBound(item,job:job,directory:parent) else {
                     item.outcome = .retained;item.reason = "Local file no longer matches its source/clip and Drive identities";item.updatedAt = Date()
                     cleanup.files[index] = item;job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint);continue
                 }
@@ -497,7 +660,7 @@ public final class StorageManager {
                     cleanup.files[index] = item;job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint);continue
                 }
                 do {
-                    switch try unlinkMediaFile(item,directoryFD:directoryFD) {
+                    switch try unlinkMediaFile(item,directoryFD:isExternal ? mediaFD : directoryFD) {
                     case .absent:
                         item.outcome = .absent;item.reason = "Already absent when cleanup resumed; no second removal";item.updatedAt = Date()
                     case .retained(let reason):
@@ -519,7 +682,7 @@ public final class StorageManager {
                     try persistMediaCleanup(&job,to:checkpoint)
                 }
             }
-            cleanup.freeBytesAfter = try Self.capacity(at:root).free
+            cleanup.freeBytesAfter = try Self.freeBytes(on:measuredDirectory)
             if cleanup.files.allSatisfy({$0.outcome != .pending}) {cleanup.completedAt = Date()}
             job.postDeliveryMediaCleanup = cleanup;try persistMediaCleanup(&job,to:checkpoint)
         } catch {
@@ -591,33 +754,23 @@ public final class StorageManager {
                 if let job: JobRecord = try? Persistence.load(dir.appendingPathComponent("job.json")),job.state == .processing {activeJobs.insert(job.id)}
             }
         }
-        if let entries = fm.enumerator(at:root,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey],options:[]) {
+        let locations = scratchRoot.path == root.path ? [root] : [root,scratchRoot]
+        for location in locations {
+            guard let entries = fm.enumerator(at:location,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey],options:[]) else {continue}
             for case let file as URL in entries {
                 let values = try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
                 if values.isSymbolicLink == true {entries.skipDescendants();continue}
                 guard values.isRegularFile == true else {continue}
                 let bytes = Int64(values.fileSize ?? 0)
                 snapshot.totalBytes += bytes
-                let relative = String(file.path.dropFirst(root.path.count+1)).split(separator:"/").map(String.init)
-                if relative.count >= 5,relative[0] == "jobs",relative[2] == "scratch" {
+                var relative = file.pathComponents.dropFirst(location.pathComponents.count)
+                // Older external attempts used scratch/jobs/<id>/scratch.
+                if location == scratchRoot,location != root,relative.first == "scratch" {relative = relative.dropFirst()}
+                let fields = Array(relative)
+                if fields.count >= 4,fields[0] == "jobs",["scratch","renders","tmp"].contains(fields[2]) {
                     snapshot.temporaryBytes += bytes
-                    if activeJobs.contains(relative[1]) {snapshot.activeBytes += bytes}
+                    if activeJobs.contains(fields[1]) {snapshot.activeBytes += bytes}
                 } else {snapshot.protectedBytes += bytes}
-            }
-        }
-        if scratchRoot.standardizedFileURL != root.standardizedFileURL,
-           let entries = fm.enumerator(at:scratchRoot,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey],options:[]) {
-            for case let file as URL in entries {
-                let values = try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
-                if values.isSymbolicLink == true {entries.skipDescendants();continue}
-                guard values.isRegularFile == true else {continue}
-                let bytes = Int64(values.fileSize ?? 0)
-                snapshot.totalBytes += bytes
-                snapshot.temporaryBytes += bytes
-                let relative = String(file.path.dropFirst(scratchRoot.path.count+1)).split(separator:"/").map(String.init)
-                if relative.count >= 5,relative[0] == "jobs",relative[2] == "scratch",activeJobs.contains(relative[1]) {
-                    snapshot.activeBytes += bytes
-                }
             }
         }
         do {
