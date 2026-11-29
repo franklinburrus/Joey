@@ -191,7 +191,9 @@ YYYY-MM-DD — Source Title — Source ID/
   clip_manifest.json
   RECONCILE.md
 
-Use verified episode/broadcast dates; use Date Unknown when unavailable. Keep ownership and episode identities distinct. Reuse the matching source-job folder on retries. Do not create X/Instagram subfolders for duplicate versions.
+For new Joe Budden clip folders use NUMBER — TITLE (for example, 945 — Maximum Punishment). Reconcile existing folders by verified source and job identity and retain their names and IDs.
+
+For date-based folders, use verified episode/broadcast dates; use Date Unknown when unavailable. Keep ownership and episode identities distinct. Reuse the matching source-job folder on retries. Do not create X/Instagram subfolders for duplicate versions.
 
 Maintain one canonical Clip Index with clip numbers, titles, exact source timestamps, measured final durations, filenames, source IDs and verified Drive links. Preserve exact fractional timing internally even when filenames use whole seconds.
 

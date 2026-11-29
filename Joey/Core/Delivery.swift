@@ -151,17 +151,21 @@ public actor DriveDelivery {
                 throw JoeyError.dependency("Existing package is incorrectly routed: \(existingFolderID), actual parents \(prior["parents"] ?? "missing"), expected \(root). Accepted media preserved; no relocation or duplicate delivery.")
             }
         }
-        let name = "\(source.episodeDate ?? "Date Unknown") — \(Persistence.safeName(source.title)) — \(Persistence.safeName(source.id))"
+        let legacyName = "\(source.episodeDate ?? "Date Unknown") — \(Persistence.safeName(source.title)) — \(Persistence.safeName(source.id))"
+        // Older Joe folders may still be untagged after an interrupted mkdir.
+        // Only creation requires a parsable current episode title.
+        let creationName = Result { route.owner == .joeBudden ? try SourceDiscovery.joeEpisodeName(source.title) : legacyName }
+        let names = Set([legacyName, try? creationName.get()].compactMap { $0 })
         let existing = try await children(root)
         let matching = existing.filter { file in
             let props = file["appProperties"] as? [String:String]
-            return props?["joeySourceID"] == source.id && props?["joeyOwner"] == source.owner.rawValue || file["name"] as? String == name
+            return props?["joeySourceID"] == source.id && props?["joeyOwner"] == source.owner.rawValue || (file["name"] as? String).map(names.contains) == true
         }
         guard matching.count <= 1 else { throw JoeyError.dependency("Duplicate matching source folders require reconciliation; no new folder created") }
         if let found = matching.first {
             guard let id = found["id"] as? String else {throw JoeyError.failed("Matching episode folder has no provider identity")}
             if let existingFolderID, existingFolderID != id {throw JoeyError.failed("Matching episode folder differs from saved provider identity") }
-            return try await reconcileEpisodeFolder(id:id,root:root,name:name,source:source,request:request,jobID:jobID,intentURL:intentURL)
+            return try await reconcileEpisodeFolder(id:id,root:root,name:found["name"] as? String ?? legacyName,source:source,request:request,jobID:jobID,intentURL:intentURL)
         }
         if let existingFolderID {
             throw JoeyError.dependency("Saved episode folder \(existingFolderID) is not the unique matching source folder under \(root)")
@@ -169,8 +173,13 @@ public actor DriveDelivery {
         // Search exact source tags across Drive as well as the canonical name.
         // This detects moved legacy packages, not just retired Joey folders.
         let escapedID = source.id.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
-        let escapedName = name.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
-        let candidates = try await requestFiles(query:"trashed=false and mimeType='application/vnd.google-apps.folder' and (appProperties has { key='joeySourceID' and value='\(escapedID)' } or name='\(escapedName)')")
+        let name = try creationName.get()
+        let nameFilters = names.sorted().map { candidate in
+            let escaped = candidate.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
+            return "name='\(escaped)'"
+        }
+        let filter = (["appProperties has { key='joeySourceID' and value='\(escapedID)' }"] + nameFilters).joined(separator:" or ")
+        let candidates = try await requestFiles(query:"trashed=false and mimeType='application/vnd.google-apps.folder' and (\(filter))")
         guard candidates.isEmpty else {
             throw JoeyError.dependency("Existing source package is outside authoritative root \(root): \(candidates.compactMap {$0["id"] as? String}.joined(separator:", ")). No duplicate package created or media relocated.")
         }
