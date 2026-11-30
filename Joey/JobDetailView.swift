@@ -26,8 +26,7 @@ struct JobDetailView: View {
         if let source = job.source, source.kind == .nativeVideo,
            FileManager.default.fileExists(atPath:source.path) {return URL(fileURLWithPath:source.path)}
         for clip in job.clips where clip.qa?.passed == true {
-            let url = model.root.appendingPathComponent("jobs/\(job.id)/\(clip.filename)")
-            if FileManager.default.fileExists(atPath:url.path) {return url}
+            if let url = model.localClipURL(job,clip) {return url}
         }
         return nil
     }

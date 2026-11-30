@@ -41,6 +41,43 @@ final class EpisodeFolderOwnershipTests: XCTestCase {
         }
     }
 
+    func testJoeCreatesNumberTitleFolderAndReusesSavedID() async throws {
+        var (source, request) = try DestinationRoutingTests().fixture(kind:.nativeVideo, joe:true)
+        source.title = "The Joe Budden Podcast Episode 945 | Maximum Punishment"
+        request.title = source.title
+        let fixture = FolderProvider(jobID:nil, untagged:true)
+        fixture.destination = .joeBuddenClips
+        fixture.exists = false
+        let delivery = try adapter(fixture)
+        let intent = try workspace().appendingPathComponent("folder-intent.json")
+        let id = try await delivery.episodeFolder(source:source, request:request, jobID:"joe-job", existingFolderID:nil, intentURL:intent)
+        XCTAssertEqual(fixture.folderName, "945 — Maximum Punishment")
+        XCTAssertEqual(fixture.properties["joeySourceID"], source.id)
+        XCTAssertEqual(fixture.properties["joeyOwner"], source.owner.rawValue)
+        fixture.folderName = "Historical folder name"
+        let retried = try await delivery.episodeFolder(source:source, request:request, jobID:"joe-job", existingFolderID:id, intentURL:intent)
+        XCTAssertEqual(retried, id)
+        XCTAssertEqual(fixture.folderName, "Historical folder name")
+        XCTAssertEqual(fixture.mkdirCount, 1)
+        XCTAssertEqual(fixture.mutations, 1)
+    }
+
+    func testJoeResumesLegacyUntaggedFolderFromCreationIntent() async throws {
+        var (source, request) = try DestinationRoutingTests().fixture(kind:.nativeVideo, joe:true)
+        source.title = "The Joe Budden Podcast Episode 945 | Maximum Punishment"
+        request.title = source.title
+        let fixture = FolderProvider(jobID:nil, untagged:true)
+        fixture.destination = .joeBuddenClips
+        fixture.folderName = "Date Unknown — " + Persistence.safeName(source.title) + " — " + Persistence.safeName(source.id)
+        let intent = try workspace().appendingPathComponent("folder-intent.json")
+        try Persistence.save(["root":fixture.destination.id, "name":fixture.folderName, "jobID":"joe-job",
+            "started":"2026-01-01T00:00:00Z"], to:intent)
+        let id = try await adapter(fixture).episodeFolder(source:source, request:request, jobID:"joe-job", existingFolderID:nil, intentURL:intent)
+        XCTAssertEqual(id, FolderProvider.id)
+        XCTAssertEqual(fixture.mkdirCount, 0)
+        XCTAssertEqual(fixture.properties["joeySourceID"], source.id)
+    }
+
     func testSameJobRetriesReuseFolderWithoutMutation() async throws {
         let directory = try workspace(), fixture = FolderProvider(jobID:"same-job")
         fixture.properties["joeySourceSHA256"] = source().sha256
@@ -218,6 +255,8 @@ private final class FolderProvider: @unchecked Sendable {
     static let id = "synthetic_episode_folder"
     static let name = "Date Unknown — Fixture — fixture-source"
     private let lock = NSLock()
+    var destination = DriveDestination.taxstoneClips
+    var folderName = FolderProvider.name
     var properties: [String:String]
     var exists = true, hasChildren = false, corruptTagReadback = false
     var loseMkdirResponse = false, claimDuringMkdir = false
@@ -241,6 +280,7 @@ private final class FolderProvider: @unchecked Sendable {
             try manifest.write(to:URL(fileURLWithPath:arguments[2]))
             return ProcessResult(stdout:Data(),stderr:"",status:0)
         case "mkdir":
+            folderName = String(arguments[1].dropFirst("fixture:".count))
             mkdirCount += 1;exists = true;createdTime = ISO8601DateFormatter().string(from:Date())
             if claimDuringMkdir {properties = ["joeySourceID":"fixture-source","joeyOwner":"taxstone","joeyJobID":"different-job"]}
             if loseMkdirResponse {throw JoeyError.failed("Synthetic lost mkdir response")}
@@ -252,14 +292,14 @@ private final class FolderProvider: @unchecked Sendable {
         lock.lock();defer {lock.unlock()}
         let url = try XCTUnwrap(request.url)
         guard url.host == "www.googleapis.com" else {throw JoeyError.failed("Unexpected provider host")}
-        let chain = [DriveDestination.taxstoneClips.id] + DriveDestination.taxstoneClips.ancestorIDs
-        let root: [String:Any] = ["id":url.lastPathComponent,"name":DriveDestination.taxstoneClips.name,
+        let chain = [destination.id] + destination.ancestorIDs
+        let root: [String:Any] = ["id":url.lastPathComponent,"name":destination.name,
             "mimeType":"application/vnd.google-apps.folder","trashed":false,
             "parents":chain.firstIndex(of:url.lastPathComponent).flatMap {$0+1 < chain.count ? [chain[$0+1]] : nil} ?? [],
             "permissions":[["type":"user","role":"owner"]]]
         func folder() -> [String:Any] {
-            ["id":Self.id,"name":Self.name,"mimeType":"application/vnd.google-apps.folder","trashed":false,
-             "permissions":[["type":"user","role":"owner"]],"parents":[DriveDestination.taxstoneClips.id],"appProperties":properties,"createdTime":createdTime]
+            ["id":Self.id,"name":folderName,"mimeType":"application/vnd.google-apps.folder","trashed":false,
+             "permissions":[["type":"user","role":"owner"]],"parents":[destination.id],"appProperties":properties,"createdTime":createdTime]
         }
         let result: [String:Any]
         if request.httpMethod == "PATCH",url.lastPathComponent == Self.id {
@@ -286,7 +326,7 @@ private final class FolderProvider: @unchecked Sendable {
         }
         else if request.httpMethod == "GET",url.lastPathComponent == "files" {
             let query = URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first(where:{$0.name == "q"})?.value ?? ""
-            if query.contains("'\(DriveDestination.taxstoneClips.id)'") {result = ["files":exists ? [folder()] : []]}
+            if query.contains("'\(destination.id)'") {result = ["files":exists ? [folder()] : []]}
             else if query.contains("'\(Self.id)'") {result = ["files":manifest != nil ? [["id":"synthetic_manifest_id","name":"clip_manifest.json"]] : hasChildren ? [["id":"existing-record","name":"clip_manifest.json"]] : []]}
             else if query.contains("appProperties has") {result = ["files":[]]}
             else {throw JoeyError.failed("Unexpected folder listing")}

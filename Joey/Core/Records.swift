@@ -132,7 +132,7 @@ public enum Records {
     /// Joey's native checkpoint. This validates evidence only; it never calls a
     /// provider or claims Joey performed the historical write.
     public static func adoptTaxstoneRegisterEvidence(job: JobRecord, receiptData: Data,
-                                                       readbackData: Data) throws -> TaxstoneRegisterEvidence {
+                                                       readbackData: Data, checkpointDirectory: URL? = nil) throws -> TaxstoneRegisterEvidence {
         guard job.request.owner == .taxstone, job.request.mode == .fullShow,
               job.request.fileToDrive, job.state == .completed,
               job.completionReconciliationRequired != true,
@@ -155,7 +155,7 @@ public enum Records {
               try Integrity.sha256(sourceURL) == source.sha256 else {
             throw JoeyError.failed("Taxstone archive bytes do not match the accepted source hash")
         }
-        try validateSavedManifest(job:job,directory:sourceURL.deletingLastPathComponent())
+        try validateSavedManifest(job:job,directory:checkpointDirectory ?? sourceURL.deletingLastPathComponent())
 
         guard let receipt = try JSONSerialization.jsonObject(with:receiptData) as? [String:Any],
               receipt["schemaVersion"] as? Int == 1,

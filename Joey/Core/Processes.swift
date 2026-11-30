@@ -144,7 +144,7 @@ public enum Processes {
         if input != nil {try refuseShellHelper(resolvedExecutable)}
         let storageRoot = StorageManager.processingRoot
         let toolName = URL(fileURLWithPath:resolvedExecutable).lastPathComponent
-        let writesMedia = toolName == "ffmpeg" || toolName == "yt-dlp" || toolName.hasPrefix("python") ||
+        let writesMedia = output != nil || toolName == "ffmpeg" || toolName == "yt-dlp" || toolName.hasPrefix("python") ||
             (toolName == "rclone" && arguments.first == "copyto" && arguments.count > 2 && arguments[2].hasPrefix("/"))
         let storageLease = try storageRoot.map {try ProcessingLock(directory:$0,name:"storage-workers.lock",shared:true)}
         defer {withExtendedLifetime(storageLease) {}}
@@ -181,7 +181,11 @@ public enum Processes {
             try? inputPipe?.fileHandleForReading.close()
             if inputOpen {try? inputPipe?.fileHandleForWriting.close()}
         }
-        process.environment = childEnvironment(ProcessInfo.processInfo.environment,overrides:environment)
+        var child = childEnvironment(ProcessInfo.processInfo.environment,overrides:environment)
+        if StorageManager.jobMediaDirectory != nil {
+            child["TMPDIR"] = try Persistence.activeTemporaryDirectory().path
+        }
+        process.environment = child
         try process.run()
         let deadline = timeout.map {ProcessInfo.processInfo.systemUptime + $0}
         do {

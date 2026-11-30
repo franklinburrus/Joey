@@ -86,6 +86,74 @@ public enum Persistence {
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
         return String((parts.isEmpty ? "Untitled" : parts).prefix(90))
     }
+    public static let scratchMountPoint = URL(fileURLWithPath: "/Volumes/Scratch", isDirectory: true)
+    public static let scratchWorkspaceRoot = URL(fileURLWithPath: "/Volumes/Scratch/joey", isDirectory: true)
+    public static var scratchDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("scratch", isDirectory: true) }
+    public static var rendersDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("renders", isDirectory: true) }
+    public static var tmpDirectory: URL { scratchWorkspaceRoot.appendingPathComponent("tmp", isDirectory: true) }
+
+    public static func isScratchMounted(_ mountURL: URL = scratchMountPoint) -> Bool {
+        var mountStat = stat()
+        var parentStat = stat()
+        let parentPath = mountURL.deletingLastPathComponent().path
+        guard lstat(mountURL.path, &mountStat) == 0,
+              (mountStat.st_mode & S_IFMT) == S_IFDIR,
+              lstat(parentPath, &parentStat) == 0 else {
+            return false
+        }
+        return mountStat.st_dev != parentStat.st_dev
+    }
+
+    static func checkedScratchRoot() throws -> URL {
+        guard isScratchMounted() else {
+            throw JoeyError.dependency("External media scratch volume /Volumes/Scratch is not mounted")
+        }
+        return try StorageManager.ensureDirectory(below:scratchMountPoint,components:["joey"])
+    }
+
+    public static func requireScratchWorkspace() throws -> (scratch: URL, renders: URL, tmp: URL) {
+        let root = try checkedScratchRoot()
+        return (try StorageManager.ensureDirectory(below:root,components:["scratch"]),
+                try StorageManager.ensureDirectory(below:root,components:["renders"]),
+                try StorageManager.ensureDirectory(below:root,components:["tmp"]))
+    }
+
+    public static func shouldUseScratchWorkspace(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) -> Bool {
+        if environment["JOEY_USE_SCRATCH_SSD"] == "1" { return true }
+        if isRunningTests || environment["XCTestConfigurationFilePath"] != nil { return false }
+        return true
+    }
+
+    private static func activeWorkDirectory(_ name: String, fallback: URL, environment: [String:String], isRunningTests: Bool) throws -> URL {
+        if let media = StorageManager.jobMediaDirectory {
+            if media.path.hasPrefix(scratchWorkspaceRoot.path+"/") {_ = try checkedScratchRoot()}
+            return try StorageManager.ensureDirectory(below:media,components:[name])
+        }
+        if StorageManager.processingRoot == nil, environment["JOEY_APP_SUPPORT_ROOT"] == nil,
+           shouldUseScratchWorkspace(environment:environment,isRunningTests:isRunningTests) {
+            return try StorageManager.ensureDirectory(below:checkedScratchRoot(),components:[name])
+        }
+        return fallback
+    }
+
+    public static func activeTemporaryDirectory(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) throws -> URL {
+        try activeWorkDirectory("tmp",fallback:FileManager.default.temporaryDirectory,environment:environment,isRunningTests:isRunningTests)
+    }
+
+    public static func activeRendersDirectory(
+        fallback: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isRunningTests: Bool = (NSClassFromString("XCTestCase") != nil)
+    ) throws -> URL {
+        try activeWorkDirectory("renders",fallback:fallback,environment:environment,isRunningTests:isRunningTests)
+    }
+
     public static var defaultRoot: URL {
         let environment = ProcessInfo.processInfo.environment
         return defaultRoot(environment:environment,homeDirectory:FileManager.default.homeDirectoryForCurrentUser)

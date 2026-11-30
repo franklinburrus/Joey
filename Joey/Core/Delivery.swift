@@ -151,17 +151,21 @@ public actor DriveDelivery {
                 throw JoeyError.dependency("Existing package is incorrectly routed: \(existingFolderID), actual parents \(prior["parents"] ?? "missing"), expected \(root). Accepted media preserved; no relocation or duplicate delivery.")
             }
         }
-        let name = "\(source.episodeDate ?? "Date Unknown") — \(Persistence.safeName(source.title)) — \(Persistence.safeName(source.id))"
+        let legacyName = "\(source.episodeDate ?? "Date Unknown") — \(Persistence.safeName(source.title)) — \(Persistence.safeName(source.id))"
+        // Older Joe folders may still be untagged after an interrupted mkdir.
+        // Only creation requires a parsable current episode title.
+        let creationName = Result { route.owner == .joeBudden ? try SourceDiscovery.joeEpisodeName(source.title) : legacyName }
+        let names = Set([legacyName, try? creationName.get()].compactMap { $0 })
         let existing = try await children(root)
         let matching = existing.filter { file in
             let props = file["appProperties"] as? [String:String]
-            return props?["joeySourceID"] == source.id && props?["joeyOwner"] == source.owner.rawValue || file["name"] as? String == name
+            return props?["joeySourceID"] == source.id && props?["joeyOwner"] == source.owner.rawValue || (file["name"] as? String).map(names.contains) == true
         }
         guard matching.count <= 1 else { throw JoeyError.dependency("Duplicate matching source folders require reconciliation; no new folder created") }
         if let found = matching.first {
             guard let id = found["id"] as? String else {throw JoeyError.failed("Matching episode folder has no provider identity")}
             if let existingFolderID, existingFolderID != id {throw JoeyError.failed("Matching episode folder differs from saved provider identity") }
-            return try await reconcileEpisodeFolder(id:id,root:root,name:name,source:source,request:request,jobID:jobID,intentURL:intentURL)
+            return try await reconcileEpisodeFolder(id:id,root:root,name:found["name"] as? String ?? legacyName,source:source,request:request,jobID:jobID,intentURL:intentURL)
         }
         if let existingFolderID {
             throw JoeyError.dependency("Saved episode folder \(existingFolderID) is not the unique matching source folder under \(root)")
@@ -169,8 +173,13 @@ public actor DriveDelivery {
         // Search exact source tags across Drive as well as the canonical name.
         // This detects moved legacy packages, not just retired Joey folders.
         let escapedID = source.id.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
-        let escapedName = name.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
-        let candidates = try await requestFiles(query:"trashed=false and mimeType='application/vnd.google-apps.folder' and (appProperties has { key='joeySourceID' and value='\(escapedID)' } or name='\(escapedName)')")
+        let name = try creationName.get()
+        let nameFilters = names.sorted().map { candidate in
+            let escaped = candidate.replacingOccurrences(of:"\\",with:"\\\\").replacingOccurrences(of:"'",with:"\\'")
+            return "name='\(escaped)'"
+        }
+        let filter = (["appProperties has { key='joeySourceID' and value='\(escapedID)' }"] + nameFilters).joined(separator:" or ")
+        let candidates = try await requestFiles(query:"trashed=false and mimeType='application/vnd.google-apps.folder' and (\(filter))")
         guard candidates.isEmpty else {
             throw JoeyError.dependency("Existing source package is outside authoritative root \(root): \(candidates.compactMap {$0["id"] as? String}.joined(separator:", ")). No duplicate package created or media relocated.")
         }
@@ -218,7 +227,7 @@ public actor DriveDelivery {
                 guard manifests.count == 1,let manifestID = manifests[0]["id"] as? String else {
                     throw JoeyError.dependency("Existing folder lacks verified job ownership, compatible manifest or recoverable empty-folder creation intent: \(id)")
                 }
-                let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
+                let temporary = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-folder-manifest-"+UUID().uuidString)
                 defer {try? FileManager.default.removeItem(at:temporary)}
                 let info = try await metadata(manifestID)
                 guard info["parents"] as? [String] == [id],info["trashed"] as? Bool == false else {throw JoeyError.failed("Existing manifest location changed")}
@@ -600,7 +609,9 @@ public actor DriveDelivery {
         return url
     }
     private func readRemoteBytes(name: String, parent: String, expectedSHA: String, expectedMD5: String, expectedBytes: Int64) async throws {
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
+        let temporaryDirectory = try Persistence.activeTemporaryDirectory()
+        try Persistence.checkDisk(at:temporaryDirectory,requiredBytes:expectedBytes)
+        let temporary = temporaryDirectory.appendingPathComponent("joey-drive-readback-"+UUID().uuidString)
         defer {try? FileManager.default.removeItem(at:temporary)}
         _ = try await runReadHelper("rclone",["copyto",remote+":"+name,temporary.path,"--drive-root-folder-id",parent,"--retries","1","--transfers","1","--checkers","1"])
         let attrs = try FileManager.default.attributesOfItem(atPath:temporary.path)
@@ -627,9 +638,12 @@ public actor DriveDelivery {
                 name:archive.name,sha:archive.sha256,md5:archiveMD5,bytes:archive.bytes,
                 destination:nil,expectedPermissions:archivePermissions)
         }
+        let clipNames = Set(job.clips.map(\.filename))
         for receipt in job.clips.compactMap(\.drive) + Array(job.companions.values) {
             guard let md5 = receipt.md5,let fingerprint = receipt.permissionFingerprint else {throw JoeyError.failed("Saved filing receipt lacks integrity/access proof: \(receipt.id)")}
-            let localURL = directory.appendingPathComponent(receipt.name)
+            let localURL = clipNames.contains(receipt.name)
+                ? try StorageManager.localMediaURL(checkpointDirectory:directory,filename:receipt.name)
+                : directory.appendingPathComponent(receipt.name)
             let local = try optionalRegularFile(localURL)
             _ = try await verify(id:receipt.id,local:local,parent:folder,
                 name:receipt.name,sha:receipt.sha256,md5:md5,bytes:receipt.bytes,destination:destination,expectedPermissions:fingerprint)

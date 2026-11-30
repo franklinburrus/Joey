@@ -96,7 +96,7 @@ import Darwin
                       job.folderID != nil,job.hasRequiredPackageEvidence else {
                     throw JoeyError.failed("Selected checkpoint is not a package-verified Taxstone Full Show without pending register reconciliation")
                 }
-                let copiedSource = jobDirectory.appendingPathComponent(URL(fileURLWithPath:source.path).lastPathComponent)
+                let copiedSource = try StorageManager.localMediaURL(checkpointDirectory:jobDirectory,filename:URL(fileURLWithPath:source.path).lastPathComponent)
                 let copiedSourceValues = try copiedSource.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey,.fileSizeKey])
                 guard copiedSourceValues.isRegularFile == true,copiedSourceValues.isSymbolicLink != true,
                       let copiedBytes = copiedSourceValues.fileSize,Int64(copiedBytes) == source.bytes,
@@ -115,7 +115,7 @@ import Darwin
                     print("Taxstone register evidence already adopted and validated; no files changed.")
                     return
                 }
-                let evidence = try Records.adoptTaxstoneRegisterEvidence(job:job,receiptData:receiptData,readbackData:readbackData)
+                let evidence = try Records.adoptTaxstoneRegisterEvidence(job:job,receiptData:receiptData,readbackData:readbackData,checkpointDirectory:jobDirectory)
                 job.taxstoneRegisterEvidence = evidence
                 guard job.hasRequiredCompletionEvidence,job.registerRows.isEmpty else {
                     throw JoeyError.failed("Adopted Taxstone checkpoint failed native completion validation")

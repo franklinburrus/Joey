@@ -143,24 +143,57 @@ public enum Acquisition {
         try validateDownloadedDuration(probe.duration,expected:expected)
         return files[0]
     }
-    public static func transcript(source: SourceRecord, request: JobRequest, configuration: Configuration, directory: URL) async throws -> Transcript? {
+    /// An older checkpoint can have only some transcript artifacts on the internal
+    /// disk. Read those in place. Direct each new payload to the active media job.
+    private struct TranscriptStorage {
+        let media: URL
+        let legacy: URL?
+
+        func input(_ relativePath: String) -> URL {
+            let current = media.appendingPathComponent(relativePath)
+            if FileManager.default.fileExists(atPath: current.path) { return current }
+            if let previous = legacy?.appendingPathComponent(relativePath),
+               FileManager.default.fileExists(atPath: previous.path) { return previous }
+            return current
+        }
+
+        var receipt: URL {
+            if let legacy { return legacy.appendingPathComponent("evidence/transcript-repair.json") }
+            return media.appendingPathComponent("transcript-repair.json")
+        }
+
+        var existingReceipt: URL {
+            if FileManager.default.fileExists(atPath: receipt.path) { return receipt }
+            return input("transcript-repair.json")
+        }
+    }
+
+    public static func transcript(source: SourceRecord, request: JobRequest, configuration: Configuration,
+                                  directory: URL, legacyDirectory: URL? = nil) async throws -> Transcript? {
+        let storage = TranscriptStorage(media: directory, legacy: legacyDirectory?.path == directory.path ? nil : legacyDirectory)
         let canonical = directory.appendingPathComponent("transcript.json")
-        let repairReceipt = directory.appendingPathComponent("transcript-repair.json")
+        let existing = storage.input("transcript.json")
+        let repairReceipt = storage.existingReceipt
         if FileManager.default.fileExists(atPath: repairReceipt.path) {
             let proof: TranscriptRepair = try Persistence.load(repairReceipt)
             // A failed attempt does not own an explicitly supplied correction.
             // Accepted repaired transcripts still require their complete proof.
             if proof.transcriptSHA256 != nil || request.transcriptPath == nil {
-                try validateTranscriptRepair(proof, source: source, directory: directory)
+                try validateTranscriptRepair(proof, source: source, storage: storage)
             }
         }
-        if FileManager.default.fileExists(atPath:canonical.path) {
-            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("transcript-repair").path),
+        if FileManager.default.fileExists(atPath:existing.path) {
+            if FileManager.default.fileExists(atPath: storage.input("transcript-repair").path),
                !FileManager.default.fileExists(atPath: repairReceipt.path), request.transcriptPath == nil {
                 throw JoeyError.invalid("Transcript repair receipt is missing; canonical transcript and retained repair files preserved")
             }
-            let old: Transcript = try Persistence.load(canonical)
+            let bytes = try Data(contentsOf: existing)
+            let old = try Persistence.decoder.decode(Transcript.self, from: bytes)
             try old.validate(sourceID:source.id,sha256:source.sha256,duration:source.duration)
+            if existing.path != canonical.path {
+                // The receipt binds the original bytes, including their JSON formatting.
+                try bytes.write(to: canonical, options: .atomic)
+            }
             return old
         }
         var input: URL
@@ -169,7 +202,7 @@ public enum Acquisition {
             // A missing optional transcript is not permission to invoke ASR.
             // Malformed/mismatched supplied or cached transcripts still fail.
             if request.transcriptPolicy == .modelIndependent {return nil}
-            input = directory.appendingPathComponent("asr-source.json")
+            input = storage.input("asr-source.json")
             if !FileManager.default.fileExists(atPath: input.path) {
                 let (python, script, model) = try transcriptionTools(configuration)
                 _ = try await Processes.run(python,[script,"--source",source.path,"--source-id",source.id,"--output",input.path,"--model-dir",model,"--cpu-threads","2"])
@@ -185,7 +218,7 @@ public enum Acquisition {
             }
             do {
                 value = try await repairTranscriptWindow(value, window: window, source: source,
-                    configuration: configuration, directory: directory)
+                    configuration: configuration, storage: storage)
             } catch is CancellationError { throw CancellationError() }
             catch let blocked as StorageBlocked { throw blocked }
             catch {
@@ -347,7 +380,7 @@ public enum Acquisition {
         var regeneratedName: String { windowEnd == nil ? "asr-tail.json" : "asr-window.json" }
     }
 
-    private static func validateTranscriptRepair(_ proof: TranscriptRepair, source: SourceRecord, directory: URL) throws {
+    private static func validateTranscriptRepair(_ proof: TranscriptRepair, source: SourceRecord, storage: TranscriptStorage) throws {
         let end = proof.windowEnd ?? source.duration
         guard proof.sourceID == source.id, proof.sourceSHA256 == source.sha256,
               proof.sourceDuration == source.duration, proof.tailStart.isFinite,
@@ -358,12 +391,12 @@ public enum Acquisition {
             throw JoeyError.invalid("Transcript repair source identity or interval changed; retained files preserved")
         }
         var files = [(URL(fileURLWithPath: source.path), proof.sourceSHA256),
-            (directory.appendingPathComponent("asr-source.json"), proof.originalASRSHA256),
-            (directory.appendingPathComponent("transcript-repair/" + proof.excerptName), proof.tailSHA256)]
+            (storage.input("asr-source.json"), proof.originalASRSHA256),
+            (storage.input("transcript-repair/" + proof.excerptName), proof.tailSHA256)]
         if let hash = proof.regeneratedASRSHA256 {
-            files.append((directory.appendingPathComponent("transcript-repair/" + proof.regeneratedName), hash))
+            files.append((storage.input("transcript-repair/" + proof.regeneratedName), hash))
         }
-        let canonical = directory.appendingPathComponent("transcript.json")
+        let canonical = storage.input("transcript.json")
         if FileManager.default.fileExists(atPath: canonical.path) {
             guard let hash = proof.transcriptSHA256 else {
                 throw JoeyError.invalid("Transcript repair lacks acceptance evidence; retained files preserved")
@@ -375,7 +408,7 @@ public enum Acquisition {
                 throw JoeyError.invalid("Transcript repair evidence changed or is unavailable: \(file.lastPathComponent); retained files preserved")
             }
         }
-        let raw = try Data(contentsOf: directory.appendingPathComponent("asr-source.json"))
+        let raw = try Data(contentsOf: storage.input("asr-source.json"))
         let original = try decodeTranscript(raw, source: source)
         guard let window = repairableTranscriptWindow(original, data: raw, source: source),
               window.start == proof.tailStart, window.end == end,
@@ -385,22 +418,25 @@ public enum Acquisition {
     }
 
     private static func repairTranscriptWindow(_ original: Transcript, window: TranscriptRepairWindow, source: SourceRecord,
-                                            configuration: Configuration, directory: URL) async throws -> Transcript {
-        let work = directory.appendingPathComponent("transcript-repair")
-        let excerpt = work.appendingPathComponent(window.isInterior ? "source-window.wav" : "source-tail.wav")
-        let generated = work.appendingPathComponent(window.isInterior ? "asr-window.json" : "asr-tail.json")
-        let raw = directory.appendingPathComponent("asr-source.json")
-        let receipt = directory.appendingPathComponent("transcript-repair.json")
+                                            configuration: Configuration, storage: TranscriptStorage) async throws -> Transcript {
+        let work = storage.media.appendingPathComponent("transcript-repair")
+        let excerptName = window.isInterior ? "source-window.wav" : "source-tail.wav"
+        let generated = storage.input("transcript-repair/" + (window.isInterior ? "asr-window.json" : "asr-tail.json"))
+        let raw = storage.input("asr-source.json")
+        let receipt = storage.existingReceipt
+        let excerpt: URL
         let start = window.start, duration = window.end - window.start
         var proof: TranscriptRepair
         if FileManager.default.fileExists(atPath: receipt.path) {
+            excerpt = storage.input("transcript-repair/" + excerptName)
             proof = try Persistence.load(receipt)
-            try validateTranscriptRepair(proof, source: source, directory: directory)
+            try validateTranscriptRepair(proof, source: source, storage: storage)
             guard proof.tailStart == start, (proof.windowEnd ?? source.duration) == window.end,
                   (proof.windowEnd != nil) == window.isInterior else {
                 throw JoeyError.invalid("Transcript repair boundary changed")
             }
         } else {
+            excerpt = work.appendingPathComponent(excerptName)
             _ = try transcriptionTools(configuration)
             guard try Integrity.sha256(URL(fileURLWithPath: source.path)) == source.sha256 else {
                 throw JoeyError.invalid("Original source changed before transcript recovery")
@@ -419,7 +455,7 @@ public enum Acquisition {
                 sourceDuration: source.duration, originalASRSHA256: try Integrity.sha256(raw),
                 tailStart: start, tailDuration: measured.duration, tailSHA256: try Integrity.sha256(excerpt),
                 windowEnd: window.isInterior ? window.end : nil)
-            try Persistence.save(proof, to: receipt)
+            try Persistence.save(proof, to: storage.receipt)
         }
         var tailSource = source
         tailSource.id = window.isInterior
@@ -429,6 +465,7 @@ public enum Acquisition {
         tailSource.sha256 = proof.tailSHA256
         tailSource.duration = proof.tailDuration
         if !FileManager.default.fileExists(atPath: generated.path) {
+            try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
             let (python, script, model) = try transcriptionTools(configuration)
             var arguments = [script, "--source", excerpt.path, "--source-id", tailSource.id,
                 "--output", generated.path, "--model-dir", model, "--cpu-threads", "2"]
@@ -461,11 +498,11 @@ public enum Acquisition {
         let alreadyAccepted = proof.transcriptSHA256 != nil
         proof.regeneratedASRSHA256 = try Integrity.sha256(generated)
         proof.transcriptSHA256 = hash
-        try validateTranscriptRepair(proof, source: source, directory: directory)
+        try validateTranscriptRepair(proof, source: source, storage: storage)
         // Save acceptance before the canonical write so interruption can recover
         // from these same validated bytes without invoking inference again.
         // An already accepted receipt, including legacy formatting, stays intact.
-        if !alreadyAccepted { try Persistence.save(proof, to: receipt) }
+        if !alreadyAccepted { try Persistence.save(proof, to: storage.receipt) }
         return combined
     }
 

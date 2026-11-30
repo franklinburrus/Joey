@@ -98,7 +98,7 @@ public enum Media {
         // absolute timestamp, while MPEG-TS reports a span despite a nonzero
         // start. Prefer stream spans, or measure packet endpoints when absent.
         if media.contains(where:{Double(streams[$0].duration ?? "") == nil}) {
-            let packets = FileManager.default.temporaryDirectory.appendingPathComponent("joey-source-packets-"+UUID().uuidString)
+            let packets = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-source-packets-"+UUID().uuidString)
             defer {try? FileManager.default.removeItem(at:packets)}
             _ = try await Processes.run("ffprobe",["-v","error","-show_packets","-show_entries","packet=stream_index,pts_time,duration_time","-of","compact=p=0:nk=0",url.path],output:packets)
             var first: [Int:Double] = [:], last: [Int:Double] = [:]
@@ -152,7 +152,7 @@ public enum Media {
     /// rawvideo's stream header alone cannot prove that frame geometry stayed
     /// constant, and diagnostic logs are not a reliable machine-readable format.
     static func classificationProof(_ url: URL, hasAudio: Bool, sha256: String) async throws -> SourceClassificationProof {
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("joey-classification-"+UUID().uuidString)
+        let work = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-classification-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:work)}
         let hashes = work.appendingPathComponent("frames.sha256"), frames = work.appendingPathComponent("frames.txt")
@@ -430,7 +430,8 @@ public enum Media {
             let background = try AudioPresentation.background(artwork:artwork,title:clip.title,width:outputProfile.width,height:outputProfile.height)
             let backgroundURL = work.appendingPathComponent("background.png")
             try AudioPresentation.writePNG(background,to:backgroundURL)
-            let video = work.appendingPathComponent("audio-video.mp4")
+            let video = try Persistence.activeRendersDirectory(fallback:work).appendingPathComponent("joey-audio-video-"+UUID().uuidString+".mp4")
+            defer {if video.deletingLastPathComponent().standardizedFileURL != work.standardizedFileURL {try? FileManager.default.removeItem(at:video)}}
             if FileManager.default.fileExists(atPath:video.path) { try FileManager.default.removeItem(at:video) }
             try await AudioPresentation.render(background:background,envelope:wave,owner:source.owner,duration:clip.expectedDuration,output:video)
             _ = try await Processes.run("ffmpeg",["-nostdin","-v","error","-y","-i",video.path,"-i",audio.path,"-map","0:v:0","-map","1:a:0",
@@ -511,10 +512,11 @@ public enum Media {
             }
             for start in stride(from:channel,to:count,by:step) {
                 let end = min(count,start+window)
-                var sourceEnergy = 0.0, errorEnergy = 0.0, sampleCount = 0
+                var sourceEnergy = 0.0, outputEnergy = 0.0, errorEnergy = 0.0, sampleCount = 0
                 for index in stride(from:start,to:end,by:channels) {
-                    let source = Double(a[index]), difference = source-Double(b[index])
+                    let source = Double(a[index]), output = Double(b[index]), difference = source-output
                     sourceEnergy += source*source
+                    outputEnergy += output*output
                     errorEnergy += difference*difference
                     sampleCount += 1
                 }
@@ -524,9 +526,17 @@ public enum Media {
                     // 48 kHz) overlapping MDCT frames. A near-silent 50 ms
                     // window immediately adjacent to a steep transient can
                     // receive MDCT pre-echo or post-ringing from the shared
-                    // ±25 ms neighbor while 1-second zero-lag correlation passes.
-                    let adjacentSourceEnergy = max(windowSourceEnergy(at:start-step),windowSourceEnergy(at:start+step))
-                    let transientLeakageBudget = sourceEnergy < adjacentSourceEnergy*0.02 ? adjacentSourceEnergy*0.01 : 0
+                    // ±25–50 ms neighbor while 1-second zero-lag correlation
+                    // passes; a dropout (outputEnergy < 0.5 * sourceEnergy)
+                    // never receives transient leakage credit.
+                    let adjacentSourceEnergy = max(
+                        windowSourceEnergy(at:start-window),
+                        windowSourceEnergy(at:start-step),
+                        windowSourceEnergy(at:start+step),
+                        windowSourceEnergy(at:start+window)
+                    )
+                    let transientLeakageBudget = (outputEnergy >= sourceEnergy*0.5 && sourceEnergy < adjacentSourceEnergy*0.02)
+                        ? adjacentSourceEnergy*0.01 : 0
                     guard errorEnergy <= max(quietBudget,sourceEnergy*0.5,transientLeakageBudget) else {
                         throw JoeyError.failed("Audio short-window fidelity failed at sample \(start): error energy \(errorEnergy), source energy \(sourceEnergy)")
                     }
@@ -638,7 +648,7 @@ public enum Media {
     private static func sourcePictureFrames(source: SourceRecord, origin: Double, interval: Interval,
                                             localTimes: [Double], width: Int, height: Int, comparison: String) async throws -> [Data] {
         guard let firstTime = localTimes.first, let lastTime = localTimes.last else {return []}
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("joey-picture-clock-"+UUID().uuidString)
+        let work = try Persistence.activeTemporaryDirectory().appendingPathComponent("joey-picture-clock-"+UUID().uuidString)
         try FileManager.default.createDirectory(at:work,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:work)}
         let pixels = work.appendingPathComponent("frames.rgb"), clock = work.appendingPathComponent("frames.framecrc")
@@ -684,10 +694,12 @@ public enum Media {
             guard pts.isFinite,pts >= previous else {throw JoeyError.failed("Source picture timeline timestamps are not ordered")}
             previous = pts
             // Subtract on the native tick clock before converting to seconds.
-            // Subtracting large floating-point seconds first can move an exact
-            // 60 fps half-tie to the preceding output tick. Snap only numerical
-            // roundoff at a half-tick, never a neighboring source frame.
-            let localTick = (timestampTicks-(origin+interval.start)/base)*base*30
+            // FFmpeg's -start_at_zero and setpts=PTS-start/TB truncate the
+            // shifted native tick to an integer frame PTS (D2TS) before fps=30
+            // rescales to the output grid.
+            let originTicks = (origin/base).rounded()
+            let shiftedTicks = ((timestampTicks-originTicks)-interval.start/base).rounded(.towardZero)
+            let localTick = shiftedTicks*base*30
             // The numerical allowance is a few floating-point ulps, not a
             // temporal tolerance or permission to choose an adjacent frame.
             let halfTick = (localTick*2).rounded()/2

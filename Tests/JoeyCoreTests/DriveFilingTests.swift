@@ -208,6 +208,20 @@ final class DriveFilingTests: XCTestCase {
         catch {XCTAssertTrue(error.localizedDescription.contains("incorrectly routed"))}
         XCTAssertEqual(provider.writes,0)
     }
+    func testInvalidJoeTitleCannotCreateClipFolder() async throws {
+        let (dir, _, _, _, provider, delivery) = try setup()
+        let (source, request) = try DestinationRoutingTests().fixture(kind:.nativeVideo, joe:true)
+        provider.destination = try DestinationResolver.resolve(source:source, request:request, asset:.clip)
+        let intent = dir.appendingPathComponent("intent.json")
+        do {
+            _ = try await delivery.episodeFolder(source:source, request:request, jobID:"joe-job", existingFolderID:nil, intentURL:intent)
+            XCTFail("Created a Joe folder without a numbered episode title")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("numbered Joe Budden Podcast"), error.localizedDescription)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath:intent.path))
+        XCTAssertEqual(provider.writes, 0)
+    }
     func testJoeFullEpisodeNamesUseNumberTitleAndOriginalExtensionWithoutDuplicateUploads() async throws {
         let titles = [
             ("The Joe Budden Podcast Episode 945 | Maximum Punishment","945 — Maximum Punishment.mp4"),

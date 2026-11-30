@@ -296,6 +296,33 @@ final class TranscriptTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: f.root.appendingPathComponent("transcript-repair.json").path))
     }
 
+    func testSplitStorageResumesAcceptedLegacyRepairWithoutRerunningInference() async throws {
+        let f = try await fixture()
+        defer { try? FileManager.default.removeItem(at: f.root) }
+        let accepted = try await adopt(f)
+        let media = f.root.appendingPathComponent("active-media")
+        try FileManager.default.createDirectory(at: media, withIntermediateDirectories: false)
+        let canonicalBytes = try Data(contentsOf: f.canonical)
+        let calls = try Data(contentsOf: f.calls)
+        try FileManager.default.removeItem(at: f.canonical)
+
+        let resumed = try await Acquisition.transcript(source: f.source, request: f.request,
+            configuration: Configuration(), directory: media, legacyDirectory: f.root)
+        XCTAssertEqual(resumed, accepted)
+        XCTAssertEqual(try Data(contentsOf: media.appendingPathComponent("transcript.json")), canonicalBytes)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f.canonical.path))
+        XCTAssertEqual(try Data(contentsOf: f.calls), calls)
+
+        try Data("changed".utf8).write(to: f.root.appendingPathComponent("transcript-repair/asr-tail.json"))
+        do {
+            _ = try await Acquisition.transcript(source: f.source, request: f.request,
+                configuration: Configuration(), directory: media, legacyDirectory: f.root)
+            XCTFail("Split-storage transcript reopened with changed historical repair evidence")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("repair evidence changed"), error.localizedDescription)
+        }
+    }
+
     func testLegacyTailReceiptAndIdentitySurviveReuseAndInterruptedCanonicalWriteUnchanged() async throws {
         var f = try await fixture()
         defer { try? FileManager.default.removeItem(at: f.root) }

@@ -62,12 +62,12 @@ struct TaxstoneReuseAcceptance: Codable {
 /// approved flag or filename can bypass source audio, artwork, waveform or profile checks.
 public enum TaxstoneReuse {
     public static func plan(request: JobRequest, source: SourceRecord, transcript: Transcript,
-                            exclusions: [AdExclusion], provider: DriveDelivery, directory: URL) async throws -> [ClipRecord] {
+                            exclusions: [AdExclusion], provider: DriveDelivery, directory: URL, evidenceDirectory: URL? = nil) async throws -> [ClipRecord] {
         try await plan(request:request,source:source,transcript:transcript,exclusions:exclusions,
-                       provider:provider as any TaxstoneReuseProvider,directory:directory)
+                       provider:provider as any TaxstoneReuseProvider,directory:directory,evidenceDirectory:evidenceDirectory)
     }
     static func plan(request: JobRequest, source: SourceRecord, transcript: Transcript,
-                     exclusions: [AdExclusion], provider: any TaxstoneReuseProvider, directory: URL) async throws -> [ClipRecord] {
+                     exclusions: [AdExclusion], provider: any TaxstoneReuseProvider, directory: URL, evidenceDirectory: URL? = nil) async throws -> [ClipRecord] {
         try Media.validateAudioClassification(source)
         guard let artwork = request.artwork else {throw JoeyError.dependency("Taxstone reuse requires episode artwork")}
         let candidates = request.taxstoneReuse ?? []
@@ -77,16 +77,18 @@ public enum TaxstoneReuse {
             throw JoeyError.invalid("Invalid legacy Drive object ID")
         }
         let workspace = try ReuseWorkspace(directory)
+        let evidence = try ReuseWorkspace(evidenceDirectory ?? directory)
         var accepted: [(ClipRecord,URL)] = []
         let reuseDirectory = workspace.root.appendingPathComponent("legacy-reuse")
         try workspace.checkTree(reuseDirectory)
-        try workspace.checkTree(workspace.root.appendingPathComponent("evidence"))
+        try evidence.checkTree(evidence.root.appendingPathComponent("evidence"))
         try workspace.createDirectory(reuseDirectory)
         for candidate in candidates.sorted(by:{($0.intervals.first?.start ?? 0,$0.driveID) < ($1.intervals.first?.start ?? 0,$1.driveID)}) {
             try Task.checkCancellation()
             let work = reuseDirectory.appendingPathComponent(candidate.driveID)
             try workspace.createDirectory(work)
-            let resultURL = work.appendingPathComponent("reconciliation.json")
+            let records = evidence.root.appendingPathComponent("legacy-reuse").appendingPathComponent(candidate.driveID)
+            let resultURL = records.appendingPathComponent("reconciliation.json")
             guard candidate.sourceSHA256 == source.sha256,!candidate.evidence.isEmpty,!candidate.md5.isEmpty else {
                 throw JoeyError.failed("Legacy reuse candidate is not bound to this source and provider object")
             }
@@ -94,7 +96,7 @@ public enum TaxstoneReuse {
             // downloading. Their speech must never appear twice in the package.
             do {_ = try TaxstoneLibrary.missing(duration:source.duration,exclusions:exclusions.map(\.interval),accepted:accepted.map {$0.0.intervals}+[candidate.intervals])}
             catch {
-                try workspace.save(["status":"NOT_ADOPTED","reason":error.localizedDescription,"driveID":candidate.driveID],to:resultURL)
+                try evidence.save(["status":"NOT_ADOPTED","reason":error.localizedDescription,"driveID":candidate.driveID],to:resultURL)
                 continue
             }
             // Each legacy object may contain multiple retained intervals.
@@ -109,7 +111,7 @@ public enum TaxstoneReuse {
                 let probe = try await Media.probe(local)
                 guard probe.video?.width == request.profile.width,probe.video?.height == request.profile.height,
                       abs((probe.video?.fps ?? 0)-30) < 0.001,probe.duration <= request.profile.maxDuration else {
-                    try workspace.save(["status":"INCOMPATIBLE","reason":"Measured dimensions/frame rate/duration differ from current shared contract","driveID":candidate.driveID],to:resultURL)
+                    try evidence.save(["status":"INCOMPATIBLE","reason":"Measured dimensions/frame rate/duration differ from current shared contract","driveID":candidate.driveID],to:resultURL)
                     continue
                 }
                 do {
@@ -118,13 +120,13 @@ public enum TaxstoneReuse {
                     // Cached QA cannot grandfather media outside the current
                     // measured contract. Preserve its bytes and record why it
                     // cannot be adopted before planning replacement coverage.
-                    try workspace.save(["status":"INCOMPATIBLE","reason":error.localizedDescription,"driveID":candidate.driveID],to:resultURL)
+                    try evidence.save(["status":"INCOMPATIBLE","reason":error.localizedDescription,"driveID":candidate.driveID],to:resultURL)
                     continue
                 }
                 // Historical accepted-qa.json lacks input bindings. Preserve it,
                 // but independently validate its media before issuing a bound receipt.
-                let qaURL = work.appendingPathComponent("accepted-qa-bound.json")
-                try workspace.check(qaURL)
+                let qaURL = records.appendingPathComponent("accepted-qa-bound.json")
+                try evidence.check(qaURL)
                 let cached: TaxstoneReuseAcceptance? = try? Persistence.load(qaURL)
                 var qa: QAReport
                 if let cached,cached.matches(source:source,clip:clip,profile:request.profile,artwork:artwork),
@@ -141,15 +143,15 @@ public enum TaxstoneReuse {
                 clip.qa = qa;clip.sha256 = qa.outputSHA256;clip.measuredDuration = probe.duration
                 clip.bytes = ((try FileManager.default.attributesOfItem(atPath:local.path))[.size] as? NSNumber)?.int64Value
                 accepted.append((clip,local))
-                try workspace.save(TaxstoneReuseAcceptance(source:source,clip:clip,profile:request.profile,artwork:artwork,qa:qa),to:qaURL)
-                try workspace.save(["status":"ADOPTED","driveID":candidate.driveID],to:resultURL)
+                try evidence.save(TaxstoneReuseAcceptance(source:source,clip:clip,profile:request.profile,artwork:artwork,qa:qa),to:qaURL)
+                try evidence.save(["status":"ADOPTED","driveID":candidate.driveID],to:resultURL)
             } catch {
                 if error is CancellationError {throw error}
                 // An inaccessible original is uncertainty, not evidence that it
                 // needs replacement. Only a measured QA failure permits a fresh render.
                 if case JoeyError.failed(let reason) = error,
                    reason.contains("validation failed") || reason.contains("Approved artwork/layout fidelity failed") || reason.contains("waveform") || reason.contains("Waveform") || reason.contains("faststart") {
-                    try workspace.save(["status":"INCOMPATIBLE","reason":reason,"driveID":candidate.driveID],to:resultURL)
+                    try evidence.save(["status":"INCOMPATIBLE","reason":reason,"driveID":candidate.driveID],to:resultURL)
                 } else {throw error}
             }
         }
@@ -198,7 +200,7 @@ public enum TaxstoneReuse {
                 if FileManager.default.fileExists(atPath:target.path) {
                     guard try Integrity.sha256(target) == clip.sha256 else {throw JoeyError.failed("Different existing accepted output preserved during reuse")}
                 } else {try FileManager.default.copyItem(at:local,to:target)}
-                try workspace.save(clip.qa,to:workspace.root.appendingPathComponent("evidence/\(clip.id)/qa.json"))
+                try evidence.save(clip.qa,to:evidence.root.appendingPathComponent("evidence/\(clip.id)/qa.json"))
             }
             combined[i].0 = clip
         }

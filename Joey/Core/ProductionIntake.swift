@@ -84,8 +84,9 @@ public struct JoeAutomationState: Codable, Sendable {
     public var afterEpisode: Int?
     public var lastCheckedAt: Date?
     public var queue: [DiscoveredSource] = []
-    /// A bounded library turn resumes here even after a failed episode or feed sort.
+    /// Preserve the successor when an attempted episode completes and leaves the queue.
     public var nextInterleavedEpisodeID: String?
+    public var lastAttemptedEpisodeID: String?
     public var lastError: String?
     /// Discovery failures use a concise action message while retaining the
     /// provider detail for diagnostics. Queue and processing errors stay in

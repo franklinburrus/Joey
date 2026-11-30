@@ -36,7 +36,8 @@ import Darwin
         guard FileManager.default.isExecutableFile(atPath:binary.path) else {
             starting = false; status = "The existing Ollama installation is unavailable. Nothing was downloaded."; return
         }
-        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("joey-assistant-" + UUID().uuidString)
+        let temporaryRoot = (try? Persistence.activeTemporaryDirectory()) ?? FileManager.default.temporaryDirectory
+        let scratch = temporaryRoot.appendingPathComponent("joey-assistant-" + UUID().uuidString)
         do {
             try FileManager.default.createDirectory(at:scratch,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let profile = scratch.appendingPathComponent("local-only.sb")

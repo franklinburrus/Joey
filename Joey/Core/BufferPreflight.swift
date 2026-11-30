@@ -119,7 +119,7 @@ public enum BufferPreflight {
             guard try size(local) == expectedBytes else {throw JoeyError.failed("Buffer preflight: local accepted output size differs from its Drive receipt")}
             return try await operation(local)
         }
-        let temporaryRoot = try StorageManager.canonicalRoot(FileManager.default.temporaryDirectory)
+        let temporaryRoot = try StorageManager.canonicalRoot(Persistence.activeTemporaryDirectory())
         let temporaryDirectory = temporaryRoot.appendingPathComponent("joey-buffer-preflight-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:temporaryDirectory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:temporaryDirectory)}
@@ -141,7 +141,7 @@ public enum BufferPreflight {
         let base = try StorageManager.canonicalRoot(root)
         let jobDirectory = base.appendingPathComponent("jobs/"+jobID,isDirectory:true)
         try StorageManager.noLinks(jobDirectory)
-        let file = jobDirectory.appendingPathComponent(filename)
+        let file = try StorageManager.localMediaURL(checkpointDirectory:jobDirectory,filename:filename)
         var st = stat()
         guard lstat(file.path,&st) == 0 else {
             if errno == ENOENT {return nil}
@@ -150,7 +150,7 @@ public enum BufferPreflight {
         guard (st.st_mode & S_IFMT) == S_IFREG,st.st_nlink == 1 else {
             throw JoeyError.invalid("Buffer preflight: accepted output is not an owned regular file")
         }
-        return try acceptedFile(root:base,jobID:jobID,filename:filename)
+        return file
     }
 
     static func validateProfile(_ profile: SharedProfile, owner: Owner, workflow: ProductionWorkflow?, now: Date = Date()) throws {
@@ -288,13 +288,10 @@ public enum BufferPreflight {
 
     static func validDriveID(_ value: String) -> Bool {value.range(of:"^[A-Za-z0-9_-]{10,}$",options:.regularExpression) != nil}
     static func acceptedFile(root: URL, jobID: String, filename: String) throws -> URL {
-        guard [jobID,filename].allSatisfy({!$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") && !$0.contains("\\") && !$0.contains("\0")}), filename.lowercased().hasSuffix(".mp4") else {throw JoeyError.invalid("Buffer preflight: unsafe job or output path")}
-        let base = root.standardizedFileURL.resolvingSymlinksInPath()
-        let file = base.appendingPathComponent("jobs").appendingPathComponent(jobID).appendingPathComponent(filename)
-        guard file.resolvingSymlinksInPath().standardizedFileURL.path == file.path,
-              (try file.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])).isRegularFile == true,
-              (try file.resourceValues(forKeys:[.isSymbolicLinkKey])).isSymbolicLink != true else {throw JoeyError.invalid("Buffer preflight: accepted output is not a regular owned file or traverses a symlink")}
-        return file
+        guard let file = try existingAcceptedFile(root:root,jobID:jobID,filename:filename) else {
+            throw JoeyError.invalid("Buffer preflight: accepted local output is missing")
+        }
+        return file.standardizedFileURL
     }
     private static func size(_ url: URL) throws -> Int64 {((try FileManager.default.attributesOfItem(atPath:url.path))[.size] as? NSNumber)?.int64Value ?? 0}
 

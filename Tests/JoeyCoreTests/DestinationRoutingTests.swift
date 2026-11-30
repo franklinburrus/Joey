@@ -24,6 +24,7 @@ final class DestinationRoutingTests: XCTestCase {
         for (owner,kind,joe,asset,expected) in combinations {
             let (source,request) = try fixture(owner:owner,kind:kind,joe:joe)
             let route = try DestinationResolver.resolve(source:source,request:request,asset:asset)
+            if joe { XCTAssertEqual(route.owner, .joeBudden) }
             XCTAssertEqual(route.rootID,expected)
             XCTAssertEqual(route.sourceID,source.id)
             XCTAssertEqual(route.sourceSHA256,source.sha256)

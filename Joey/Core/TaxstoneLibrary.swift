@@ -127,7 +127,7 @@ public actor TaxstoneLibrary {
         episode.plannedClips = job.clips.count
         let accepted = try job.clips.filter {clip in
             guard clip.qa?.passed == true,let hash = clip.sha256,clip.qa?.outputSHA256 == hash else {return false}
-            let local = directory.appendingPathComponent(clip.filename)
+            let local = try StorageManager.localMediaURL(checkpointDirectory:directory,filename:clip.filename)
             var st = stat()
             if lstat(local.path,&st) == 0 {
                 guard (st.st_mode & S_IFMT) == S_IFREG,

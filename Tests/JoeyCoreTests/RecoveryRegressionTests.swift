@@ -1,8 +1,65 @@
 import XCTest
 import Darwin
 @testable import JoeyCore
+@testable import JoeyInterface
 
 final class RecoveryRegressionTests: XCTestCase {
+    @MainActor func testJoeQueueYieldsOnLowSpaceAndUsesSavedCursorAfterRestart() async throws {
+        let root = try workspace()
+        defer {try? FileManager.default.removeItem(at:root)}
+        let episodes = (1...2).map { (number: Int) -> DiscoveredSource in
+            DiscoveredSource(id:"youtube:abcdefghij\(number)",title:"Episode \(number)",
+                url:"https://www.youtube.com/watch?v=abcdefghij\(number)",duration:600,
+                channelID:SourceDiscovery.joeChannelID,episodeNumber:number)
+        }
+        var ids: [String] = []
+        for episode in episodes {
+            let request = try ProductionIntake.request(source:episode,content:.joeBudden,mode:.fullShow,sharedProfile:nil)
+            let job = JobRecord(id:try request.stableID(),request:request)
+            try Persistence.save(job,to:root.appendingPathComponent("jobs/\(job.id)/job.json"))
+            ids.append(job.id)
+        }
+        let savedQueue = root.appendingPathComponent("joe-automation.json")
+        func runPass(_ model: JobModel) async {
+            let pass = Task {
+                await StorageManager.$capacityOverride.withValue({0}) {
+                    await model.runJoeQueue()
+                }
+            }
+            let timeout = Task {
+                try await Task.sleep(nanoseconds:5_000_000_000)
+                pass.cancel()
+            }
+            defer {timeout.cancel()}
+            await pass.value
+        }
+        let first = JobModel(root:root,startsAutomatically:false)
+        first.joeAutomation.enabled = true
+        first.joeAutomation.afterEpisode = 0
+        first.joeAutomation.queue = [episodes[0]]
+        await first.refresh()
+        await runPass(first)
+        let blocked = try XCTUnwrap(first.jobs.first { $0.id == ids[0] })
+        XCTAssertNotNil(blocked.storageRequiredBytes)
+        XCTAssertFalse(first.busy)
+        XCTAssertNoThrow(try ProcessingLock(directory:root))
+
+        let reopened = JobModel(root:root,startsAutomatically:false)
+        reopened.joeAutomation = try Persistence.load(savedQueue)
+        XCTAssertEqual(reopened.joeAutomation.lastAttemptedEpisodeID,episodes[0].id)
+        reopened.joeAutomation.reconcile(episodes,completed:[])
+        await reopened.refresh()
+        await runPass(reopened)
+        // Both attempts checkpoint low space. The newly discovered episode went
+        // first, then the older one received one retry before this pass ended.
+        XCTAssertEqual(reopened.selected,ids[0])
+        XCTAssertTrue(reopened.jobs.allSatisfy { $0.storageRequiredBytes != nil && $0.clips.isEmpty })
+        let final: JoeAutomationState = try Persistence.load(savedQueue)
+        XCTAssertEqual(final.queue.map(\.id),episodes.map(\.id))
+        XCTAssertEqual(final.nextInterleavedEpisodeID,episodes[1].id)
+        XCTAssertNoThrow(try ProcessingLock(directory:root))
+    }
+
     func testHistoricalAcceptedDurationRetainsSavedHardLimitWithoutNewEncodingMargin() async throws {
         let root = try workspace()
         defer {try? FileManager.default.removeItem(at:root)}
@@ -562,6 +619,135 @@ final class RecoveryRegressionTests: XCTestCase {
         }
     }
 
+    func testSplitWorkspaceFilesNewMediaAndReopensAfterVerifiedEviction() async throws {
+        let root = try workspace(), volume = try workspace()
+        defer {
+            try? FileManager.default.removeItem(at:root)
+            try? FileManager.default.removeItem(at:volume)
+        }
+        let generated = root.appendingPathComponent("fixture.mp4")
+        _ = try await Processes.run("ffmpeg",["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=2",
+            "-an","-c:v","libx264","-pix_fmt","yuv420p",generated.path])
+        var request = try Fixtures.request(dir:root,path:generated.path)
+        request.localPath = nil
+        request.originalURL = "https://x.com/i/broadcasts/synthetic"
+        request.sourceID = "x:broadcast:synthetic"
+        request.archiveReference = "https://drive.google.com/file/d/synthetic_archive_123456789/view"
+        request.expectedSourceSHA256 = try Integrity.sha256(generated)
+        request.fileToDrive = true
+        let suppliedTranscript = root.appendingPathComponent("supplied.json")
+        try Persistence.save(Transcript(sourceID:request.sourceID,sourceSHA256:try Integrity.sha256(generated),duration:2,
+            engine:"Synthetic test only",segments:[TranscriptSegment(start:0,end:2,text:"Complete generated fixture.")]),to:suppliedTranscript)
+        request.transcriptPath = suppliedTranscript.path
+        let provider = RecoveryDelivery(archivedSourceBytes:try Data(contentsOf:generated),successfulMediaUploads:true)
+        let id = try request.stableID()
+        let durable = root.appendingPathComponent("jobs/"+id)
+        let media = volume.appendingPathComponent("jobs/"+id)
+        try await StorageManager.$testMediaWorkspace.withValue(volume) {
+            try await Coordinator.$deliveryOverride.withValue(provider) {
+                let result = try await Coordinator(root:root).run(request) {job in
+                    guard job.state == .qaPassed,job.stage == "local package" else {return}
+                    XCTAssertEqual(job.source?.path,media.appendingPathComponent("original.mp4").path)
+                    let clip = try XCTUnwrap(job.clips.first)
+                    XCTAssertEqual(try Integrity.sha256(media.appendingPathComponent(clip.filename)),clip.sha256)
+                    for name in ["original.mp4",clip.filename,"transcript.json","scratch"] {
+                        XCTAssertFalse(FileManager.default.fileExists(atPath:durable.appendingPathComponent(name).path),name)
+                        XCTAssertTrue(FileManager.default.fileExists(atPath:media.appendingPathComponent(name).path),name)
+                    }
+                    XCTAssertTrue(FileManager.default.fileExists(atPath:durable.appendingPathComponent("evidence/1/qa.json").path))
+                }
+                XCTAssertEqual(result.state,.completed,result.error ?? "")
+                let clip = try XCTUnwrap(result.clips.first)
+                XCTAssertFalse(FileManager.default.fileExists(atPath:media.appendingPathComponent("original.mp4").path))
+                XCTAssertFalse(FileManager.default.fileExists(atPath:media.appendingPathComponent(clip.filename).path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath:media.appendingPathComponent("transcript.json").path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath:durable.appendingPathComponent("clip_manifest.json").path))
+                XCTAssertTrue(FileManager.default.fileExists(atPath:durable.appendingPathComponent("job.json").path))
+                let calls = await provider.calls
+                let reopened = try await Coordinator(root:root).run(request)
+                XCTAssertEqual(reopened.state,.completed,reopened.error ?? "")
+                XCTAssertEqual(reopened.clips.first?.drive?.id,clip.drive?.id)
+                let afterReopen = await provider.calls
+                XCTAssertEqual(afterReopen,calls)
+            }
+        }
+    }
+
+    func testSSDDisconnectAfterFinalReadbackPreservesCompletedWithoutDeletionAuthority() async throws {
+        let root = try workspace(), volume = try workspace()
+        defer {
+            try? FileManager.default.removeItem(at:root)
+            try? FileManager.default.removeItem(at:volume)
+        }
+        var request = try Fixtures.request(dir:root,path:"unused")
+        request.fileToDrive = true
+        var (job,durable) = try completed(request,root:root)
+        job.state = .qaPassed
+        job.clips[0].drive = nil
+        job.companions = [:]
+        job.registerRows = []
+        let checkpoint = durable.appendingPathComponent("job.json")
+        try Persistence.save(job,to:checkpoint)
+        let media = volume.appendingPathComponent("jobs/"+job.id)
+        let offline = volume.appendingPathComponent("disconnected-job")
+        let name = job.clips[0].filename
+        try FileManager.default.createDirectory(at:media,withIntermediateDirectories:true)
+        try FileManager.default.moveItem(at:durable.appendingPathComponent(name),to:media.appendingPathComponent(name))
+        let provider = RecoveryDelivery(successfulMediaUploads:true,afterPackageReadback:{
+            try FileManager.default.moveItem(at:media,to:offline)
+        })
+        try await StorageManager.$testMediaWorkspace.withValue(volume) {
+            try await Coordinator.$deliveryOverride.withValue(provider) {
+                let result = try await Coordinator(root:root).run(request)
+                XCTAssertEqual(result.state,.completed,result.error ?? "")
+                let stored: JobRecord = try Persistence.load(checkpoint)
+                XCTAssertEqual(stored.state,.completed)
+                XCTAssertTrue(stored.hasRequiredCompletionEvidence)
+                XCTAssertNil(stored.postDeliveryMediaCleanup)
+                XCTAssertTrue(stored.storageWarnings?.contains(where:{$0.contains("Local media retained")}) == true)
+                let calls = await provider.calls
+                try FileManager.default.moveItem(at:offline,to:media)
+                let reopened = try await Coordinator(root:root).run(request)
+                XCTAssertEqual(reopened.state,.completed)
+                XCTAssertNil(reopened.postDeliveryMediaCleanup)
+                XCTAssertEqual(try Integrity.sha256(media.appendingPathComponent(name)),stored.clips[0].sha256)
+                let reopenedCalls = await provider.calls
+                XCTAssertEqual(reopenedCalls,calls)
+            }
+        }
+    }
+
+    func testSplitWorkspaceResumesLegacyOriginalAndAcceptedClipWithoutRedownloading() async throws {
+        let root = try workspace(), volume = try workspace()
+        defer {
+            try? FileManager.default.removeItem(at:root)
+            try? FileManager.default.removeItem(at:volume)
+        }
+        var request = try Fixtures.request(dir:root,path:"unused")
+        request.fileToDrive = true
+        var (saved,directory) = try completed(request,root:root)
+        saved.state = .qaPassed
+        saved.clips[0].drive = nil
+        saved.companions = [:]
+        saved.registerRows = []
+        try Persistence.save(saved,to:directory.appendingPathComponent("job.json"))
+        let provider = RecoveryDelivery(filingFault:"package-verify",successfulMediaUploads:true)
+        let result = try await StorageManager.$testMediaWorkspace.withValue(volume) {
+            try await Coordinator.$deliveryOverride.withValue(provider) {
+                try await Coordinator(root:root).run(request) {job in
+                    XCTAssertFalse(job.stage.hasPrefix("render clip"),"Legacy accepted media must be reused")
+                }
+            }
+        }
+        XCTAssertEqual(result.error,"Synthetic package verification failure")
+        XCTAssertEqual(result.state,.qaPassed)
+        XCTAssertNil(result.postDeliveryMediaCleanup)
+        XCTAssertEqual(result.source?.path,saved.source?.path)
+        XCTAssertEqual(try Integrity.sha256(directory.appendingPathComponent(saved.clips[0].filename)),saved.clips[0].sha256)
+        let downloads = await provider.downloads
+        XCTAssertEqual(downloads,0)
+    }
+
     func testVerifiedDeliveryEvictsLocalClipAndReopensWithoutProviderWork() async throws {
         let root = try workspace();defer {try? FileManager.default.removeItem(at:root)}
         var request = try Fixtures.request(dir:root,path:"unused")
@@ -791,7 +977,11 @@ final class RecoveryRegressionTests: XCTestCase {
     }
 
     func testMissingTaxstoneRegisterRecoveryDoesNotRerenderOrRetranscribe() async throws {
-        let root = try workspace();defer {try? FileManager.default.removeItem(at:root)}
+        let root = try workspace(), volume = try workspace()
+        defer {
+            try? FileManager.default.removeItem(at:root)
+            try? FileManager.default.removeItem(at:volume)
+        }
         var request = try Fixtures.request(dir:root,path:"unused")
         request.owner = .taxstone;request.fileToDrive = true
         var (saved,directory) = try completed(request,root:root)
@@ -800,10 +990,18 @@ final class RecoveryRegressionTests: XCTestCase {
         let acceptedHash = try Integrity.sha256(directory.appendingPathComponent(saved.clips[0].filename))
         try Persistence.save(saved,to:directory.appendingPathComponent("job.json"))
         let provider = RecoveryDelivery()
-        let result = try await Coordinator.$deliveryOverride.withValue(provider) {
-            try await Coordinator(root:root).run(request) {job in
-                XCTAssertFalse(job.stage.hasPrefix("render clip"),"Register-only recovery must not rerender accepted media")
-                XCTAssertFalse(job.stage == "transcription","Register-only recovery must not retranscribe accepted source")
+        let media = volume.appendingPathComponent("jobs/"+saved.id)
+        XCTAssertFalse(FileManager.default.fileExists(atPath:media.path))
+        let result = try await StorageManager.$testMediaWorkspace.withValue(volume) {
+            try await Coordinator.$deliveryOverride.withValue(provider) {
+                try await Coordinator(root:root).run(request) {job in
+                    XCTAssertFalse(job.stage.hasPrefix("render clip"),"Register-only recovery must not rerender accepted media")
+                    XCTAssertFalse(job.stage == "transcription","Register-only recovery must not retranscribe accepted source")
+                    if job.stage == "register reconciliation" {
+                        XCTAssertTrue(FileManager.default.fileExists(atPath:media.appendingPathComponent("tmp").path))
+                        XCTAssertEqual(try Persistence.activeTemporaryDirectory().path,media.appendingPathComponent("tmp").path)
+                    }
+                }
             }
         }
         XCTAssertEqual(result.state,.completed,result.error ?? "")
@@ -1476,6 +1674,53 @@ final class RecoveryRegressionTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath:directory.appendingPathComponent(saved.clips[0].filename).path),
                        "Completed Drive recovery removes only the Joey-owned local clip")
     }
+
+    func testDeterministicQAFailureFailsFastToNeedsAttentionWithoutRerenderingOnRetry() async throws {
+        let root = try workspace();defer {try? FileManager.default.removeItem(at:root)}
+        let original = root.appendingPathComponent("source.mp4")
+        _ = try await Processes.run("ffmpeg",["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=440:duration=2","-c:v","libx264","-preset","ultrafast","-pix_fmt","yuv420p","-c:a","aac",original.path])
+        var request = try Fixtures.request(dir:root,path:original.path)
+        request.profile = try Fixtures.landscapeProfile(dir:root)
+        request.profile.x!.maxBytes = 10_000
+        request.profile.instagram!.maxBytes = 10_000
+        let transcriptURL = root.appendingPathComponent("transcript.json")
+        try Persistence.save(Transcript(sourceID:request.sourceID,sourceSHA256:try Integrity.sha256(original),duration:2,
+            engine:"Synthetic test only",segments:[TranscriptSegment(start:0,end:2,text:"Complete synthetic source.")]),to:transcriptURL)
+        request.transcriptPath = transcriptURL.path
+
+        let coordinator = try Coordinator(root:root)
+        let first = try await coordinator.run(request)
+        XCTAssertEqual(first.state,.failed)
+        XCTAssertEqual(first.clips.count,1)
+        XCTAssertEqual(first.clips[0].failureStage,"QA clip 1")
+        XCTAssertNotNil(first.clips[0].error)
+
+        let scratchDir = await coordinator.directory(for:first.id).appendingPathComponent("scratch/1")
+        let initialAttempts = Set(try FileManager.default.contentsOfDirectory(atPath:scratchDir.path))
+        XCTAssertEqual(initialAttempts.count,1)
+
+        let qaStages = ReusableSourceDownloadCounter()
+        let retried = try await coordinator.run(request) {job in
+            if job.stage == "QA clip 1" {await qaStages.increment()}
+        }
+        let qaStageUpdates = await qaStages.count
+        XCTAssertGreaterThan(qaStageUpdates,0)
+        XCTAssertEqual(retried.state,.failed)
+        XCTAssertEqual(retried.stage,"QA clip 1")
+        XCTAssertEqual(JobPresentation(job:retried).status,"Needs attention")
+        XCTAssertEqual(retried.clips[0].failureStage,"QA clip 1")
+        XCTAssertEqual(retried.clips[0].error,first.clips[0].error)
+
+        let allAttempts = Set(try FileManager.default.contentsOfDirectory(atPath:scratchDir.path))
+        let newAttempts = allAttempts.subtracting(initialAttempts)
+        XCTAssertEqual(newAttempts.count,1)
+        let newAttemptDir = scratchDir.appendingPathComponent(try XCTUnwrap(newAttempts.first))
+        XCTAssertFalse(FileManager.default.fileExists(atPath:newAttemptDir.appendingPathComponent("selected.wav").path),
+                       "Deterministic QA fail-fast must not invoke Media.render on retry")
+        XCTAssertFalse(FileManager.default.fileExists(atPath:newAttemptDir.appendingPathComponent("render.partial.mp4").path),
+                       "Deterministic QA fail-fast must not create a new render.partial.mp4 on retry")
+    }
 }
 
 private actor ReusableSourceDownloadCounter {
@@ -1500,9 +1745,12 @@ private actor RecoveryDelivery: CoordinatorDelivery {
     let companionFailureName: String?
     let companionFailureAfterCommit: Bool
     let successfulMediaUploads: Bool
+    let afterPackageReadback: @Sendable () throws -> Void
     init(suspendAfterCommit: Bool = false, original: URL? = nil, archivedSourceBytes: Data? = nil,
          filingFault: String = "none", companionFailureName: String? = nil,
-         companionFailureAfterCommit: Bool = true, successfulMediaUploads: Bool = false) {
+         companionFailureAfterCommit: Bool = true, successfulMediaUploads: Bool = false,
+         afterPackageReadback: @escaping @Sendable () throws -> Void = {}) {
+        self.afterPackageReadback = afterPackageReadback
         self.suspendAfterCommit = suspendAfterCommit;self.original = original
         self.archivedSourceBytes = archivedSourceBytes;self.filingFault = filingFault
         self.companionFailureName = companionFailureName;self.companionFailureAfterCommit = companionFailureAfterCommit
@@ -1542,7 +1790,10 @@ private actor RecoveryDelivery: CoordinatorDelivery {
         for receipt in job.clips.compactMap(\.drive) + Array(job.companions.values) {
             let stored = committed[receipt.name]
             guard stored != nil else {continue} // Historical synthetic receipt has no live-provider fixture.
-            let localHash = try Integrity.sha256(directory.appendingPathComponent(receipt.name))
+            let local = job.clips.contains(where:{$0.filename == receipt.name})
+                ? try StorageManager.localMediaURL(checkpointDirectory:directory,filename:receipt.name)
+                : directory.appendingPathComponent(receipt.name)
+            let localHash = try Integrity.sha256(local)
             let identityMatches = stored?.id == receipt.id && stored?.name == receipt.name &&
                 stored?.parent == receipt.parent && stored?.bytes == receipt.bytes &&
                 stored?.sha256 == receipt.sha256 && stored?.destination == receipt.destination &&
@@ -1552,6 +1803,7 @@ private actor RecoveryDelivery: CoordinatorDelivery {
                 throw JoeyError.failed("Synthetic provider bytes differ from current package")
             }
         }
+        try afterPackageReadback()
     }
     func reconcileRegister(job: JobRecord, tab: String) async throws -> [String] {
         calls += 1;return DestinationResolver.requiresDUBRegister(job.request) && filingFault != "register" ? job.clips.enumerated().map {"\(tab)!\($0.offset+2):\($0.element.drive!.id)"} : []

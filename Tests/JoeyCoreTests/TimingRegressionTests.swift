@@ -367,4 +367,120 @@ final class TimingRegressionTests: XCTestCase {
         XCTAssertNotNil(qa.checks["source_picture_timeline"])
         XCTAssertNotNil(qa.checks["approved_outro"])
     }
+
+    func test24FPSSourceAtHalfTickCutWithSetptsNativeTickTruncationPassesPictureTimelineQA() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("joey-24fps-setpts-"+UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let original = dir.appendingPathComponent("source-24fps.mp4")
+        _ = try await Processes.run("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=s=160x90:r=24:d=3",
+            "-f","lavfi","-i","sine=frequency=440:duration=3","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p",
+            "-video_track_timescale","12288","-c:a","aac",original.path])
+        let source = try await Media.inspect(original,request:Fixtures.request(dir:dir,path:original.path))
+        let profile = try Fixtures.landscapeProfile(dir:dir)
+        let clip = ClipRecord(id:1,title:"24fps half-tick cut",intervals:[Interval(0.4,2.4)],filename:"clip-24fps.mp4")
+        let output = dir.appendingPathComponent(clip.filename)
+        let receipt = try await Media.render(source:source,clip:clip,profile:profile,artwork:nil,work:dir,output:output)
+        let qa = try await Media.validate(output:output,source:source,clip:clip,profile:profile,render:receipt,work:dir)
+        XCTAssertTrue(qa.passed)
+        XCTAssertNotNil(qa.checks["source_picture_timeline"])
+    }
+
+    func test23976FPSSourceAtHalfTickCutWithSetptsNativeTickTruncationPassesPictureTimelineQA() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("joey-23976fps-setpts-"+UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let original = dir.appendingPathComponent("source-23976fps.mp4")
+        _ = try await Processes.run("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=s=160x90:r=24000/1001:d=3",
+            "-f","lavfi","-i","sine=frequency=440:duration=3","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p",
+            "-video_track_timescale","24000","-c:a","aac",original.path])
+        let source = try await Media.inspect(original,request:Fixtures.request(dir:dir,path:original.path))
+        let profile = try Fixtures.landscapeProfile(dir:dir)
+        let clip = ClipRecord(id:1,title:"23.976fps half-tick cut",intervals:[Interval(0.06675,2.06675)],filename:"clip-23976fps.mp4")
+        let output = dir.appendingPathComponent(clip.filename)
+        let receipt = try await Media.render(source:source,clip:clip,profile:profile,artwork:nil,work:dir,output:output)
+        let qa = try await Media.validate(output:output,source:source,clip:clip,profile:profile,render:receipt,work:dir)
+        XCTAssertTrue(qa.passed)
+        XCTAssertNotNil(qa.checks["source_picture_timeline"])
+    }
+
+    func test2997FPSSourceAtHalfTickCutWithSetptsNativeTickTruncationPassesPictureTimelineQA() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("joey-2997fps-setpts-"+UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let original = dir.appendingPathComponent("source-2997fps.mp4")
+        _ = try await Processes.run("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=s=160x90:r=30000/1001:d=3",
+            "-f","lavfi","-i","sine=frequency=440:duration=3","-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p",
+            "-video_track_timescale","30000","-c:a","aac",original.path])
+        let source = try await Media.inspect(original,request:Fixtures.request(dir:dir,path:original.path))
+        let profile = try Fixtures.landscapeProfile(dir:dir)
+        let start = (501.0 / 30000.0).nextUp
+        let clip = ClipRecord(id:1,title:"29.97fps half-tick cut",intervals:[Interval(start,start+2.0)],filename:"clip-2997fps.mp4")
+        let output = dir.appendingPathComponent(clip.filename)
+        let receipt = try await Media.render(source:source,clip:clip,profile:profile,artwork:nil,work:dir,output:output)
+        let qa = try await Media.validate(output:output,source:source,clip:clip,profile:profile,render:receipt,work:dir)
+        XCTAssertTrue(qa.passed)
+        XCTAssertNotNil(qa.checks["source_picture_timeline"])
+    }
+
+    func testEpisode981Clip1PostReleaseAACSmearPassesWhileAdjacentQuietDropoutFails() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("joey-ep981-post-release-"+UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let original = dir.appendingPathComponent("post-release.mp4")
+        // Reproduce Episode 981 Clip 1 (366.775s, sample 8802600): active
+        // speech ends cleanly at 0.775s with a 5 ms low-level decay tail just
+        // above quietBudget (0.00005), followed by silence encoded through aac_at 112k.
+        let expr = "if(lt(t\\,0.200)\\,0\\,if(lt(t\\,0.775)\\,0.34*(sin(2*PI*240*t)+0.6*sin(2*PI*880*t)+0.25*sin(2*PI*1760*t))\\,if(lt(t\\,0.780)\\,0.0046*sin(2*PI*880*t)\\,0)))"
+        _ = try await Processes.run("ffmpeg",["-v","error","-f","lavfi","-i","testsrc2=s=160x90:r=30:d=2",
+            "-f","lavfi","-i","aevalsrc=\(expr)|\(expr):s=48000:d=2:c=stereo",
+            "-c:v","libx264","-preset","veryfast","-pix_fmt","yuv420p","-c:a","pcm_s16le",original.path])
+        let source = try await Media.inspect(original,request:Fixtures.request(dir:dir,path:original.path))
+        let profile = try Fixtures.landscapeProfile(dir:dir)
+        let (output,clip,receipt) = try await render(source,dir,profile,intervals:[Interval(0,2)])
+        let qa = try await Media.validate(output:output,source:source,clip:clip,profile:profile,render:receipt,work:dir)
+        XCTAssertTrue(qa.passed)
+
+        // Check both (a) Episode 981 Clip 1 post-release MDCT smear when peak
+        // energy sits in the -50 ms (start - window) neighbor while -25 ms
+        // (start - step) has lower energy, and (b) strict rejection when that
+        // same near-silent window (sourceEnergy ~5.61e-05 > quietBudget) is
+        // dropped to silence (outputEnergy < 0.5 * sourceEnergy).
+        let channels = 2, rate = 12_000
+        var expected = [Float](repeating:0,count:rate*2*channels)
+        for sample in 2400..<9000 { // 0.200..0.750s strong syllable body
+            let value = Float(0.28 * sin(2 * .pi * 330 * Double(sample) / Double(rate)))
+            expected[sample*channels] = value
+            expected[sample*channels+1] = value
+        }
+        // Make [0.725..0.750) strong (~3.6) and [0.750..0.775) much softer (~0.002)
+        // so at window start = 0.775s (sample 18600), -50 ms carries the transient
+        // while -25 ms is already below 0.02^-1 * sourceEnergy.
+        for sample in 9000..<9300 {
+            let value = Float(0.0025 * sin(2 * .pi * 330 * Double(sample) / Double(rate)))
+            expected[sample*channels] = value
+            expected[sample*channels+1] = value
+        }
+        for sample in 9300..<9360 { // 0.775..0.780s faint tail -> sourceEnergy ~5.61e-05 > quietBudget (5.0e-05)
+            let value = Float(0.0014 * sin(2 * .pi * 900 * Double(sample) / Double(rate)))
+            expected[sample*channels] = value
+            expected[sample*channels+1] = value
+        }
+        var postReleaseSmear = expected
+        for sample in 9300..<9420 {
+            let ring = Float(0.0052 * cos(2 * .pi * 900 * Double(sample) / Double(rate)))
+            postReleaseSmear[sample*channels] += ring
+            postReleaseSmear[sample*channels+1] += ring
+        }
+        XCTAssertNoThrow(try Media.validateAudioSamples(expected,postReleaseSmear,channels:channels,duration:2))
+
+        var adjacentQuietDropout = postReleaseSmear
+        for sample in 9300..<9900 {
+            adjacentQuietDropout[sample*channels] = 0
+            adjacentQuietDropout[sample*channels+1] = 0
+        }
+        XCTAssertThrowsError(try Media.validateAudioSamples(expected,adjacentQuietDropout,channels:channels,duration:2)) {
+            XCTAssertTrue($0.localizedDescription.contains("Audio short-window fidelity failed"),"\($0)")
+        }
+    }
 }

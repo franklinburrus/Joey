@@ -432,4 +432,57 @@ final class StorageTests: XCTestCase {
         XCTAssertTrue(again.registerRows.isEmpty)
     }
 
+    func testExternalScratchMountGuardAndRouting() throws {
+        XCTAssertFalse(Persistence.isScratchMounted(URL(fileURLWithPath:"/nonexistent-scratch-volume")))
+        XCTAssertFalse(Persistence.isScratchMounted(FileManager.default.temporaryDirectory))
+        XCTAssertTrue(Persistence.shouldUseScratchWorkspace(environment:[:],isRunningTests:false))
+        XCTAssertFalse(Persistence.shouldUseScratchWorkspace(environment:[:],isRunningTests:true))
+        XCTAssertTrue(Persistence.shouldUseScratchWorkspace(environment:["JOEY_USE_SCRATCH_SSD":"1"],isRunningTests:true))
+
+        let f = try fixture()
+        let root = try StorageManager.canonicalRoot(f.root)
+        XCTAssertEqual(try StorageManager.resolveScratchRoot(for:root),root)
+        let base = root.appendingPathComponent("disposable-media",isDirectory:true)
+        try FileManager.default.createDirectory(at:base,withIntermediateDirectories:false)
+        try StorageManager.$testMediaWorkspace.withValue(base) {
+            let durable = root.appendingPathComponent("jobs/"+f.job.id,isDirectory:true)
+            let media = try StorageManager.mediaDirectory(root:root,jobID:f.job.id)
+            XCTAssertEqual(media.path,base.appendingPathComponent("jobs/"+f.job.id).path)
+            let manager = try StorageManager(root:root,lock:f.lock)
+            let attempt = try manager.begin(jobID:f.job.id,clipID:2)
+            XCTAssertEqual(attempt.deletingLastPathComponent().path,media.appendingPathComponent("scratch/2").path)
+            let attempts = durable.appendingPathComponent("storage-attempts")
+            XCTAssertTrue(FileManager.default.fileExists(atPath:attempts.appendingPathComponent(attempt.lastPathComponent+".json").path))
+            try StorageManager.$jobMediaDirectory.withValue(media) {
+                XCTAssertEqual(try Persistence.activeTemporaryDirectory().path,media.appendingPathComponent("tmp").path)
+                XCTAssertEqual(try Persistence.activeRendersDirectory(fallback:durable).path,media.appendingPathComponent("renders").path)
+            }
+            let legacy = try StorageManager.localMediaURL(checkpointDirectory:durable,filename:"accepted.mp4")
+            XCTAssertEqual(legacy.path,durable.appendingPathComponent("accepted.mp4").path)
+            try Data("other".utf8).write(to:media.appendingPathComponent("accepted.mp4"))
+            XCTAssertThrowsError(try StorageManager.localMediaURL(checkpointDirectory:durable,filename:"accepted.mp4"))
+            XCTAssertThrowsError(try StorageManager.mediaDirectory(root:root,jobID:"../escape"))
+            XCTAssertThrowsError(try StorageManager.localMediaURL(checkpointDirectory:durable,filename:"../escape"))
+
+            XCTAssertEqual(try StorageManager.capacity(at:root).reserve,10_000_000_000)
+            try StorageManager.$processingRoot.withValue(root) {
+                try StorageManager.$capacityOverride.withValue({10_000_000_100}) {
+                    XCTAssertNoThrow(try Persistence.checkDisk(at:media,requiredBytes:100))
+                    XCTAssertThrowsError(try Persistence.checkDisk(at:media,requiredBytes:101)) { error in
+                        XCTAssertEqual((error as? StorageBlocked)?.required,10_000_000_101)
+                    }
+                }
+            }
+            XCTAssertThrowsError(try StorageManager.checkCapacity(at:root,requiredBytes:100,available:10_000_000_099)) {error in
+                XCTAssertEqual((error as? StorageBlocked)?.required,10_000_000_100)
+            }
+            XCTAssertNoThrow(try StorageManager.checkCapacity(at:root,requiredBytes:100,available:10_000_000_100))
+            // Simulate removal of the routed volume. The durable root still exists.
+            try FileManager.default.moveItem(at:base,to:root.appendingPathComponent("detached-media"))
+            XCTAssertThrowsError(try Persistence.checkDisk(at:root,requiredBytes:1))
+            XCTAssertThrowsError(try StorageManager.capacity(at:root))
+            XCTAssertThrowsError(try StorageManager.mediaDirectory(root:root,jobID:f.job.id))
+            XCTAssertEqual(try StorageManager.localMediaURL(checkpointDirectory:durable,filename:"accepted.mp4").path,legacy.path)
+        }
+    }
 }

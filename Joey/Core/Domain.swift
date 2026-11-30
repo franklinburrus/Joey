@@ -469,6 +469,9 @@ struct PostDeliveryMediaCleanup: Codable, Equatable, Sendable {
     var packageVerifiedAt: Date
     var directoryInode: UInt64
     var directoryDevice: Int32
+    // Optional for existing intents, whose payloads all used the durable job directory.
+    var mediaDirectoryInode: UInt64?
+    var mediaDirectoryDevice: Int32?
     var files: [PostDeliveryMediaFile]
     var removedBytes: Int64 = 0
     var freeBytesBefore: Int64?
